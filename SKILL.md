@@ -273,7 +273,7 @@ What it does (idempotent, safe to schedule):
 3. Writes plaintext JSON to `~/.openclaw/workspace/healthsync-server/data/<sync_id>.json`
 4. If `HEALTHSYNC_VAULT_PATH` is set, runs `process_sync.sh` to append to the daily Obsidian note
 
-**Important: `poll-v5` is consumable.** Each call removes the syncs it returns from the relay queue (TTL on the relay side is 24h for the queue, 15min for individual sync records). Do not run this manually if you also have a cron polling — you'll lose syncs to the cron.
+**Important: `poll-v5` is consumable.** Each call removes the syncs it returns from the relay queue (TTL on the relay side is 24h for the queue and 24h for individual sync records). Do not run this manually if you also have a cron polling — you'll lose syncs to the cron.
 
 Recommended schedule: every 15 minutes via cron or LaunchAgent.
 
@@ -455,7 +455,7 @@ fpOk        = recipientDevice.fingerprint === payload.fingerprint
 syncId      = payload.sync_id ?? payload.batch_id ?? randomUUID()
 
 KV writes:
-  sync:<recipientId>:<syncId>           (TTL 900s — the encrypted record)
+  sync:<recipientId>:<syncId>           (TTL 86400s — the encrypted record)
   queue:<recipientId>                    (TTL 86400s — sync_id list)
   dedup:<senderId>:<recipientId>:<syncId> (TTL 86400s)
 ```
@@ -554,16 +554,17 @@ Every `/api/register-v5` call mints fresh tokens. If both the agent and the app 
 
 ## 9. Health data schema (after decrypt)
 
-Each decrypted sync is a JSON document containing one or more day-buckets with namespaced metrics:
+Each decrypted sync is one JSON record for one calendar day (daily aggregates, not raw samples). Field names as the iOS app 1.2.4 sends them:
 
 ```json
 {
-  "activity": { "steps", "distance_km", "active_calories", "basal_calories", "exercise_minutes", "flights_climbed", "stand_hours", "walking_speed_kmh" },
-  "body": { "weight_kg", "height_cm", "bmi", "body_fat_percentage", "lean_body_mass_kg" },
-  "heart": { "resting_hr", "average_hr", "max_hr", "min_hr", "hrv", "vo2_max", "oxygen_saturation", "respiratory_rate" },
-  "sleep": { "total_hours", "in_bed_hours", "core_hours", "deep_hours", "rem_hours", "efficiency", "sessions" },
-  "workouts": [{ "type", "duration_minutes", "calories", "distance_km", "average_hr", "max_hr" }]
+  "sync_id", "schema_version", "aggregation": "daily", "day", "timezone", "generated_at",
+  "activity": { "steps", "distance_km", "active_calories_kcal", "basal_calories_kcal", "exercise_minutes", "stand_minutes", "flights_climbed", "walking_speed_kmh" },
+  "heart": { "resting_hr_bpm", "hr_avg_bpm", "hr_min_bpm", "hr_max_bpm", "hrv_ms", "spo2_pct", "respiratory_rate_rpm", "walking_hr_avg_bpm" },
+  "body": { "weight_kg", "bmi", "body_fat_pct", "lean_mass_kg" },
+  "sleep": { "total_hours", "in_bed_hours", "core_hours", "deep_hours", "rem_hours", "awake_hours", "efficiency" },
+  "workouts": [{ "type", "start", "end", "duration_sec", "calories_kcal", "distance_km", "heart_rate": { "avg_bpm", "min_bpm", "max_bpm", "samples" } }]
 }
 ```
 
-70+ metric fields total. Missing fields = HealthKit had no data for that metric on that day.
+27 fields in the four sections, plus the workout list. The five sections are optional: a missing section or field means HealthKit had no data for it on that day. The app asks HealthKit for read access to 29 data types (26 quantity types plus sleep analysis, stand hours and workouts) and for no write access.

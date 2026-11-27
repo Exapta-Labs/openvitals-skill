@@ -2,7 +2,9 @@
 
 Pair an AI agent with the [**Open Vitals**](https://openvitals.exaptalabs.com) iOS app to receive your Apple HealthKit data end-to-end encrypted, decrypt it locally, and pipe it into whatever you want — Obsidian notes, an LLM, a home server, a spreadsheet.
 
-> **What this is:** the *receiving* side of Open Vitals. The iOS app on your iPhone sends encrypted health data to a relay; this skill is the runbook + scripts your agent uses to pair, poll the relay, and decrypt the payloads.
+> **What this is:** the *receiving* side of Open Vitals **Private mode**. The iOS app on your iPhone sends encrypted health data to a relay; this skill is the runbook + scripts your agent uses to pair, poll the relay, and decrypt the payloads.
+>
+> **What this is not:** the app also has a Connected mode, where Claude reads summaries through a hosted MCP connector (`https://connect.openvitals.app/mcp`). That mode does not use this repository and is **not end-to-end**: the connector service holds the key and decrypts in memory to answer. The iOS app, the relay and the connector are closed source; this repository is the only open part.
 
 ## Requirements
 
@@ -10,7 +12,7 @@ Pair an AI agent with the [**Open Vitals**](https://openvitals.exaptalabs.com) i
 - Python 3.10+ with `cryptography` package (`pip3 install cryptography`)
 - `curl`, `jq`, `bash`
 - Optional: `qrencode` (Homebrew: `brew install qrencode`) for PNG QR generation
-- Open Vitals app installed on your iPhone (App Store / TestFlight)
+- Open Vitals app installed on your iPhone ([App Store](https://apps.apple.com/app/id6773071347), iOS 17 or later). The download is free; syncing needs the in-app subscription (US$2.99 a month or US$19.99 a year, with a 7-day free trial)
 
 ## Install
 
@@ -18,7 +20,7 @@ Pair an AI agent with the [**Open Vitals**](https://openvitals.exaptalabs.com) i
 git clone https://github.com/Exapta-Labs/openvitals-skill.git ~/projects/openvitals-skill
 
 # Tell your agent where the skill lives
-echo 'export SKILL_DIR="$HOME/skills/openvitals-skill"' >> ~/.zshrc
+echo 'export SKILL_DIR="$HOME/projects/openvitals-skill"' >> ~/.zshrc
 echo 'export HEALTHSYNC_RELAY_URL="https://healthsync.hal9000bot.com"' >> ~/.zshrc
 source ~/.zshrc
 
@@ -40,9 +42,11 @@ The agent reads `SKILL.md`, walks the pairing flow, prints a CONNECT_HEX (or a P
 
 ## How the crypto works (TL;DR)
 
-- **Pairing:** Apple device and agent each generate an X25519 keypair. They exchange public keys via a QR code (out-of-band). Both derive a shared session key with HKDF (salt `HealthSync-E2E-v5`).
-- **Transit:** the relay (Cloudflare Worker) only sees opaque ciphertext + a poll_token. The relay holds payloads for max 15 minutes, then auto-deletes.
-- **At rest on the relay:** ChaCha20-Poly1305 ciphertext under the session key the relay does not hold.
+- **Pairing:** the agent generates an Ed25519 signing keypair and an X25519 encryption keypair on your machine. The app reads the public keys from a QR code (out-of-band). The private keys never leave your machine.
+- **Each envelope:** the app generates a fresh (ephemeral) X25519 key for every day it sends, derives a key with HKDF-SHA256 (salt `HealthSync-E2E-v5`) and seals the day with ChaCha20-Poly1305. There is no long-lived session key.
+- **Transit:** the relay (Cloudflare Worker) cannot open the envelopes: it only ever receives public keys. It does see metadata: a random id for each side, the push token of the phone, the size and arrival time of each envelope, and three fields that sit outside the ciphertext (the calendar day it covers, when it was generated, a sync id). It keeps the IP address of a new registration for up to two hours as a rate-limit key.
+- **At rest on the relay:** envelopes are deleted when your side fetches them and expire after 24 hours otherwise. The relay keeps at most 50 envelopes per destination; older ones are dropped.
+- **Background sync:** the relay sends a silent push to the phone every hour, but iOS decides when the app wakes. Read "hourly" as the schedule the relay tries, not as a guarantee.
 
 Naming detail: internal identifiers (env vars, HKDF salt, LaunchAgent label) all start with the legacy `HealthSync` string. The iOS app hardcodes them — renaming would break crypto compatibility. The user-facing product name is "Open Vitals"; the wire protocol name stays "HealthSync" forever.
 
@@ -50,7 +54,7 @@ Naming detail: internal identifiers (env vars, HKDF salt, LaunchAgent label) all
 
 Default: `https://healthsync.hal9000bot.com` (Cloudflare Worker `openvitals-relay`, run by the project author).
 
-It's a public relay — you don't need an account, just a pairing handshake from your iPhone. If you want your own private relay, message the author for the Worker source.
+It's a public relay: you don't need an account, just a pairing handshake from your iPhone. You cannot run your own relay today: the relay source is not published, `connect_hex_v5.py` and `verify_hex.py` refuse any other relay address, and the hourly silent push needs the author's Apple push key. If you want no relay at all, the app's Local mode posts the daily JSON to `/api/health-sync` on an address in your own network (`scripts/server.cjs` is a receiver for it); the app does not encrypt in that mode.
 
 ## Troubleshooting
 
@@ -60,7 +64,7 @@ For issues: open a [GitHub Issue](https://github.com/Exapta-Labs/openvitals-skil
 
 ## Status
 
-Pre-1.0. The skill is operational and used in production by the author. Pairing flow, polling, decryption, and Obsidian sync all work. API surface may evolve as the iOS app adds features.
+Pre-1.0. The repository has the pairing flow, the poller and the decryption, which writes each day as a JSON file. The optional Obsidian step (`process_sync.sh`) reads flat field names from an older payload and has not been re-checked against the nested daily record described in `SKILL.md` section 9. API surface may evolve as the iOS app adds features.
 
 ## License
 

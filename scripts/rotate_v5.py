@@ -35,12 +35,13 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from workspace import keep_old_identity, workspace
+from workspace import BACKUP_PREFIX, keep_old_identity, workspace
 
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -185,6 +186,20 @@ def main() -> None:
     cert = dict(cert_core)
     cert["sig_by_prev_sig_key"] = base64.b64encode(sig).decode()
 
+    # Keep the new keys on disk BEFORE the relay hears of them. If it accepts and
+    # its answer is lost, the phone will seal with keys that only exist here;
+    # decrypt_sync_v5.py finds them in this folder.
+    os.umask(0o077)
+    new_state = {**state, "version": 5, "id": agent_id, "fingerprint": new_fingerprint,
+                 "sig_pub_b64": new_sig_b64, "enc_pub_b64": new_enc_b64}
+    pem = (serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    new_sig_pem, new_enc_pem = new_sig_priv.private_bytes(*pem), new_enc_priv.private_bytes(*pem)
+    unconfirmed = BASE_DIR / time.strftime(f"{BACKUP_PREFIX}%Y%m%d-%H%M%S-unconfirmed-rotation")
+    (unconfirmed / "secrets").mkdir(parents=True)
+    (unconfirmed / "state.json").write_text(json.dumps(new_state, indent=2))
+    (unconfirmed / "secrets" / SIG_KEY_PATH.name).write_bytes(new_sig_pem)
+    (unconfirmed / "secrets" / ENC_KEY_PATH.name).write_bytes(new_enc_pem)
+
     # 5. POST to /api/rotate-v5.
     rotate_url = f"{relay_url}/api/rotate-v5"
     body_json = json.dumps(cert, separators=(",", ":"))
@@ -199,15 +214,18 @@ def main() -> None:
             check=True, capture_output=True, text=True, timeout=20,
         )
         result = json.loads(proc.stdout)
-    except subprocess.CalledProcessError as e:
-        print(f"ERROR: curl failed (code {e.returncode}): {e.stderr}")
-        sys.exit(1)
-    except json.JSONDecodeError:
-        print(f"ERROR: invalid JSON from relay: {proc.stdout[:200]}")
+    except (subprocess.SubprocessError, ValueError) as e:
+        print(f"ERROR: no usable answer from the relay ({type(e).__name__}). It may or may not have rotated.")
+        print(f"Both sets of keys are kept; the new ones are in {unconfirmed}")
+        print("Whatever the phone sends can be opened either way. If new data stops arriving, see SKILL.md Step 2.-1.")
         sys.exit(1)
 
     if result.get("status") != "ok" or result.get("new_fingerprint") != new_fingerprint:
         print(f"ERROR: rotation rejected by relay: {result}")
+        if result.get("error") in ("bad_request", "rate_limited"):
+            shutil.rmtree(unconfirmed)  # refused before any change: nobody will ever use these keys
+        else:
+            print(f"The new keys are kept in {unconfirmed}, in case it did rotate.")
         sys.exit(1)
 
     print(f"\n✅ Relay accepted rotation. new_fingerprint={result['new_fingerprint']}")
@@ -218,32 +236,11 @@ def main() -> None:
     keep_old_identity(BASE_DIR)
     SECRETS_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(SECRETS_DIR, 0o700)
-    SIG_KEY_PATH.write_bytes(
-        new_sig_priv.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
-    )
+    SIG_KEY_PATH.write_bytes(new_sig_pem)
     os.chmod(SIG_KEY_PATH, 0o600)
-    ENC_KEY_PATH.write_bytes(
-        new_enc_priv.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
-    )
+    ENC_KEY_PATH.write_bytes(new_enc_pem)
     os.chmod(ENC_KEY_PATH, 0o600)
-
-    state.update(
-        {
-            "version": 5,
-            "id": agent_id,
-            "fingerprint": new_fingerprint,
-            "sig_pub_b64": new_sig_b64,
-            "enc_pub_b64": new_enc_b64,
-        }
-    )
+    state = new_state
     STATE_FILE.write_text(json.dumps(state, indent=2))
 
     # connect-qr.json (if present) — refresh keys/fingerprint, keep id + relay.
@@ -271,6 +268,8 @@ def main() -> None:
         if "relay" not in connect:
             connect["relay"] = {"url": relay_url}
         CONNECT_JSON.write_text(json.dumps(connect, indent=2))
+
+    shutil.rmtree(unconfirmed)  # now they are the current ones
 
     # relay-config.json — refresh fingerprint (tokens unchanged).
     config["fingerprint"] = new_fingerprint

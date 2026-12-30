@@ -13,32 +13,45 @@ set -uo pipefail
 
 SK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"            # this scripts/ dir
 POLLER="$SK/sync_poller.sh"
-WS="${HEALTHSYNC_WS:-$HOME/.openclaw/workspace/healthsync-server}"
 LABEL="com.openvitals.sync-poller"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+UD="$HOME/.config/systemd/user"
 INTERVAL_SEC="${HEALTHSYNC_POLL_INTERVAL:-300}"
 say() { printf 'ensure_daemon: %s\n' "$*"; }
+xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+# The value that setting $1 has in the job as it is installed now, if any.
+job_setting() {
+  local v=""
+  if [ "$(uname -s)" = Darwin ]; then
+    v=$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$1" "$PLIST" 2>/dev/null) || v=""
+  else
+    v=$(sed -n "s/^Environment=\"\{0,1\}$1=\([^\"]*\)\"\{0,1\}\$/\1/p" "$UD/$LABEL.service" 2>/dev/null | head -1)
+    [ -n "$v" ] || v=$(crontab -l 2>/dev/null | grep "# $LABEL" | sed -n "s/.*$1='\([^']*\)'.*/\1/p" | head -1)
+  fi
+  printf '%s' "$v"
+}
+
+# Settings given now, or else the ones the job already has: running this again
+# (or pairing again) must not erase them.
+PY_SET="${HEALTHSYNC_PYTHON:-$(job_setting HEALTHSYNC_PYTHON)}"
+DATA_SET="${HEALTHSYNC_DATA_DIR:-$(job_setting HEALTHSYNC_DATA_DIR)}"
+WS="${HEALTHSYNC_WS:-}"
+if [ -z "$WS" ]; then
+  WS="$(job_setting HEALTHSYNC_WS)"
+  [ -f "$WS/relay-config.json" ] || WS="$HOME/.openclaw/workspace/healthsync-server"
+fi
 
 mkdir -p "$WS" 2>/dev/null || true
 installed=""   # which supervisor got set up (launchd|systemd-user|cron); empty = none
 
-# Optional settings of the job. Given now, or else the ones it already has:
-# pairing again must not erase them.
-PY_SET="${HEALTHSYNC_PYTHON:-}"
-DATA_SET="${HEALTHSYNC_DATA_DIR:-}"
-
 case "$(uname -s)" in
   Darwin)
-    PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-    plist_env() { /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$1" "$PLIST" 2>/dev/null || true; }
-    if [ -f "$PLIST" ]; then
-      PY_SET="${PY_SET:-$(plist_env HEALTHSYNC_PYTHON)}"
-      DATA_SET="${DATA_SET:-$(plist_env HEALTHSYNC_DATA_DIR)}"
-    fi
     EXTRA=""
     [ -z "$PY_SET" ] || EXTRA="$EXTRA
-    <key>HEALTHSYNC_PYTHON</key><string>$PY_SET</string>"
+    <key>HEALTHSYNC_PYTHON</key><string>$(xml "$PY_SET")</string>"
     [ -z "$DATA_SET" ] || EXTRA="$EXTRA
-    <key>HEALTHSYNC_DATA_DIR</key><string>$DATA_SET</string>"
+    <key>HEALTHSYNC_DATA_DIR</key><string>$(xml "$DATA_SET")</string>"
     mkdir -p "$HOME/Library/LaunchAgents"
     cat > "$PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -47,17 +60,17 @@ case "$(uname -s)" in
 <dict>
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key>
-  <array><string>/bin/bash</string><string>$POLLER</string></array>
+  <array><string>/bin/bash</string><string>$(xml "$POLLER")</string></array>
   <key>StartInterval</key><integer>$INTERVAL_SEC</integer>
   <key>RunAtLoad</key><true/>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>HOME</key><string>$HOME</string>
-    <key>HEALTHSYNC_WS</key><string>$WS</string>
+    <key>HOME</key><string>$(xml "$HOME")</string>
+    <key>HEALTHSYNC_WS</key><string>$(xml "$WS")</string>
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>$EXTRA
   </dict>
-  <key>StandardOutPath</key><string>$WS/sync_poller.out.log</string>
-  <key>StandardErrorPath</key><string>$WS/sync_poller.err.log</string>
+  <key>StandardOutPath</key><string>$(xml "$WS")/sync_poller.out.log</string>
+  <key>StandardErrorPath</key><string>$(xml "$WS")/sync_poller.err.log</string>
 </dict>
 </plist>
 PLIST
@@ -91,14 +104,10 @@ PLIST
     #  - linger enabled BEFORE we call --user (chicken-and-egg otherwise)
     : "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
     export XDG_RUNTIME_DIR
-    loginctl enable-linger "$USER" 2>/dev/null || true
+    loginctl enable-linger "${USER:-$(id -un)}" 2>/dev/null || true
 
     if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
-      UD="$HOME/.config/systemd/user"
       mkdir -p "$UD"
-      unit_env() { sed -n "s/^Environment=\"$1=\(.*\)\"\$/\1/p" "$UD/$LABEL.service" 2>/dev/null | head -1; }
-      PY_SET="${PY_SET:-$(unit_env HEALTHSYNC_PYTHON)}"
-      DATA_SET="${DATA_SET:-$(unit_env HEALTHSYNC_DATA_DIR)}"
       EXTRA=""
       [ -z "$PY_SET" ] || EXTRA="$EXTRA
 Environment=\"HEALTHSYNC_PYTHON=$PY_SET\""
@@ -113,7 +122,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/bin/bash $POLLER
-Environment=HEALTHSYNC_WS=$WS$EXTRA
+Environment="HEALTHSYNC_WS=$WS"$EXTRA
 TimeoutStartSec=90
 UNIT
       cat > "$UD/$LABEL.timer" <<UNIT
@@ -133,12 +142,18 @@ UNIT
       if systemctl --user enable --now "$LABEL.timer" 2>/dev/null; then
         installed="systemd-user"
         say "systemd-user timer installed and started ($LABEL.timer, every ${INTERVAL_SEC}s)"
+        # It takes over from the cron fallback of an earlier run without a session.
+        if crontab -l 2>/dev/null | grep -q "# $LABEL"; then
+          crontab -l 2>/dev/null | grep -v "# $LABEL" | crontab - 2>/dev/null && say "cron entry removed"
+        fi
         # Older instructions installed the same job by hand under another name.
-        # Now that ours runs, turn that one off, but only if it is the same job.
+        # Now that ours runs, turn that one off, but only if it is the same job,
+        # with no setting of its own (a Python in a venv, another data folder...).
         OLD="openvitals-sync-poller"
         old_unit="$(systemctl --user cat "$OLD.service" 2>/dev/null || true)"
         if printf '%s\n' "$old_unit" | grep -qxF "ExecStart=/bin/bash $POLLER" &&
-           printf '%s\n' "$old_unit" | grep -qxF "Environment=HEALTHSYNC_WS=$WS"; then
+           printf '%s\n' "$old_unit" | grep -qxF "Environment=HEALTHSYNC_WS=$WS" &&
+           [ "$(printf '%s\n' "$old_unit" | grep -c "^Environment")" -eq 1 ]; then
           systemctl --user disable --now "$OLD.timer" 2>/dev/null || true
           say "replaces the older $OLD.timer (same job, now disabled)"
         elif [ -n "$old_unit" ]; then
@@ -151,9 +166,6 @@ UNIT
     if [ -z "$installed" ] && command -v crontab >/dev/null 2>&1; then
       mins=$(( INTERVAL_SEC / 60 )); [ "$mins" -lt 1 ] && mins=1
       CRONLOG="$WS/sync_poller.cron.log"
-      cron_env() { crontab -l 2>/dev/null | grep "# $LABEL" | sed -n "s/.*$1='\([^']*\)'.*/\1/p" | head -1; }
-      PY_SET="${PY_SET:-$(cron_env HEALTHSYNC_PYTHON)}"
-      DATA_SET="${DATA_SET:-$(cron_env HEALTHSYNC_DATA_DIR)}"
       EXTRA=""
       [ -z "$PY_SET" ] || EXTRA="$EXTRA HEALTHSYNC_PYTHON='$PY_SET'"
       [ -z "$DATA_SET" ] || EXTRA="$EXTRA HEALTHSYNC_DATA_DIR='$DATA_SET'"

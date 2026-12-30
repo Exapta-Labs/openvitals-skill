@@ -94,7 +94,8 @@ def load_private_key() -> "X25519PrivateKey":
     require_crypto()
     if not PRIVATE_KEY_FILE.exists():
         print(f"ERROR: Private key not found: {PRIVATE_KEY_FILE}", file=sys.stderr)
-        print("Run onboard_v5.py first.", file=sys.stderr)
+        print("Look for a copy in identity-backup-*/. If this machine was never paired, see SKILL.md Step 2.",
+              file=sys.stderr)
         sys.exit(1)
 
     private_key = serialization.load_pem_private_key(PRIVATE_KEY_FILE.read_bytes(), password=None)
@@ -113,8 +114,8 @@ def identity_for(envelope: dict, private_key, state: dict):
     if wanted != (state.get("id"), state.get("fingerprint")):
         for folder in sorted(BASE_DIR.glob(BACKUP_PREFIX + "*"), reverse=True):
             try:
-                old = json.loads((folder / "state.json").read_text())
-                if wanted == (old.get("id"), old.get("fingerprint")):
+                old = read_identity(folder)
+                if old and wanted == (old["id"], old["fingerprint"]):
                     return serialization.load_pem_private_key((folder / KEY_NAME).read_bytes(), password=None), old
             except (OSError, ValueError):
                 continue
@@ -123,11 +124,25 @@ def identity_for(envelope: dict, private_key, state: dict):
 
 def load_state() -> dict:
     """Load local state (id, fingerprint)."""
-    if not STATE_FILE.exists():
-        print("ERROR: state.json not found. Run onboard_v5.py first.", file=sys.stderr)
+    state = read_identity(BASE_DIR)
+    if state is None:
+        print(f"ERROR: no readable state.json or connect-qr.json in {BASE_DIR}.", file=sys.stderr)
+        print("Look for a copy in identity-backup-*/. If this machine was never paired, see SKILL.md Step 2.",
+              file=sys.stderr)
         sys.exit(1)
-    with open(STATE_FILE) as f:
-        return json.load(f)
+    return state
+
+
+def read_identity(folder: Path):
+    """id and fingerprint, from state.json or from the connect payload, which has the same two."""
+    for name in ("state.json", "connect-qr.json"):
+        try:
+            found = json.loads((folder / name).read_text())
+            if found["id"] and found["fingerprint"]:
+                return found
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
 
 
 def derive_key(shared_secret: bytes, agent_id: str) -> bytes:

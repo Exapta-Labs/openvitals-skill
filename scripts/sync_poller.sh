@@ -24,7 +24,7 @@ umask 077   # log, heartbeat and data are private to this user
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
 
-[ -f "$CFG" ] || { log "FATAL: $CFG missing — agent not paired (run onboard_v5.py)"; exit 1; }
+[ -f "$CFG" ] || { log "FATAL: $CFG missing — not paired, or the workspace moved (HEALTHSYNC_WS). Run scripts/check_token.sh"; exit 1; }
 load_cfg() {
   RELAY=$("$PY" -c "import json;print(json.load(open('$CFG'))['relay_url'])" 2>/dev/null)
   POLL_TOKEN=$("$PY" -c "import json;print(json.load(open('$CFG'))['poll_token'])" 2>/dev/null)

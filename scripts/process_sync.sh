@@ -17,7 +17,7 @@ fi
 DATA_DIR="${HEALTHSYNC_DATA_DIR:-}"
 if [ -z "$DATA_DIR" ]; then
     WS="${HEALTHSYNC_WS:-$HOME/.openclaw/workspace/healthsync-server}"
-    [ -d "$WS/data" ] || WS="$HOME/.openclaw/workspace/healthsync-server"
+    [ -f "$WS/secrets/encryption_private_key_v5.pem" ] || WS="$HOME/.openclaw/workspace/healthsync-server"
     DATA_DIR="$WS/data"
 fi
 
@@ -151,7 +151,10 @@ print(f"Moved {len(fresh)} file(s) to processed/")
 
 
 def git(*args):
-    return subprocess.run(["git", "-C", str(vault), *args], capture_output=True, text=True).returncode
+    try:
+        return subprocess.run(["git", "-C", str(vault), *args], capture_output=True).returncode
+    except OSError:
+        return 1  # git is not installed
 
 
 if notes and git("rev-parse", "--is-inside-work-tree") == 0:

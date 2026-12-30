@@ -15,6 +15,7 @@ import os
 import plistlib
 import re
 import shutil
+import site
 import stat
 import subprocess
 import sys
@@ -126,6 +127,7 @@ class Case(unittest.TestCase):
             "HOME": str(self.home), "PATH": f"{self.bin}:/usr/bin:/bin", "USER": "tester",
             "TMPDIR": str(self.tmp), "SKILL_DIR": str(REPO), "PYTHONDONTWRITEBYTECODE": "1",
             "LC_ALL": "en_US.UTF-8", "PYTHONIOENCODING": "utf-8",
+            "PYTHONUSERBASE": site.getuserbase(),  # the library may be a `pip install --user`
         }
 
     def stub(self, name, body):
@@ -308,6 +310,17 @@ class StaleStateStep(Case):
         self.relay.fail = {"/api/register-v5": (503, {"error": "unavailable"})}
         self.assertEqual(self.step().returncode, 1)
 
+    def test_missing_config_is_repaired_with_the_same_identity(self):
+        self.pair()
+        before = self.identity()
+        (self.ws / "relay-config.json").unlink()
+        self.assertEqual(self.step().returncode, 0)
+        self.assertEqual(self.identity(), before)
+        self.assertTrue((self.ws / "relay-config.json").exists())
+
+    def test_never_paired(self):
+        self.assertEqual(self.step().returncode, 2)
+
     def test_force_keeps_a_copy_of_the_old_identity(self):
         self.pair()
         before = self.identity()
@@ -418,6 +431,39 @@ class Pollers(Case):
         self.send("2026-01-02")
         self.run_cmd("bash", script)
         self.assertEqual(self.saved_days(), ["2026-01-01", "2026-01-02"])
+
+    @for_each_poller
+    def test_rotation_whose_answer_was_lost(self, script):
+        # The relay took the new keys, but this side never heard back.
+        self.relay.fail = {"/api/rotate-v5": (200, b"")}
+        before = self.identity()
+        self.assertNotEqual(self.run_cmd("python3", SCRIPTS / "rotate_v5.py", "--yes").returncode, 0)
+        self.assertEqual(self.identity(), before)
+        kept = [json.loads(f.read_text()) for f in self.ws.glob("identity-backup-*/state.json")]
+        new = [k for k in kept if k["fingerprint"] != json.loads(before["state.json"])["fingerprint"]]
+        self.assertEqual(len(new), 1)
+        old_state = (self.ws / "state.json").read_text()
+        (self.ws / "state.json").write_text(json.dumps(new[0]))
+        self.send("2026-01-01")  # the phone seals with the new key
+        (self.ws / "state.json").write_text(old_state)
+        self.run_cmd("bash", script)
+        self.assertEqual(self.saved_days(), ["2026-01-01"])
+
+    @for_each_poller
+    def test_rotation_refused_leaves_no_extra_keys(self, script):
+        self.relay.fail = {"/api/rotate-v5": (403, {"error": "bad_request"})}
+        self.assertNotEqual(self.run_cmd("python3", SCRIPTS / "rotate_v5.py", "--yes").returncode, 0)
+        self.assertEqual(list(self.ws.glob("identity-backup-*")), [])
+        self.relay.fail = {"/api/rotate-v5": (500, {"error": "internal"})}  # may have rotated before failing
+        self.assertNotEqual(self.run_cmd("python3", SCRIPTS / "rotate_v5.py", "--yes").returncode, 0)
+        self.assertEqual(len(list(self.ws.glob("identity-backup-*"))), 1)
+
+    @for_each_poller
+    def test_missing_state_is_read_from_the_connect_payload(self, script):
+        self.send("2026-01-01")
+        (self.ws / "state.json").unlink()
+        self.run_cmd("bash", script)
+        self.assertEqual(self.saved_days(), ["2026-01-01"])
 
     @for_each_poller
     def test_new_identity_before_it_is_registered(self, script):
@@ -549,6 +595,20 @@ class Folders(Case):
         env = plistlib.loads(plist.read_bytes())["EnvironmentVariables"]
         self.assertEqual((env.get("HEALTHSYNC_PYTHON"), env.get("HEALTHSYNC_DATA_DIR")), ("/opt/py", "/d d"))
 
+    @unittest.skipUnless(sys.platform == "darwin", "launchd")
+    def test_job_definition_stays_valid(self):
+        self.pair()
+        moved = self.tmp / "R&D"
+        shutil.move(self.ws, moved)
+        plist = self.home / "Library/LaunchAgents/com.openvitals.sync-poller.plist"
+        plist.write_text("damaged")
+        for env in ({"HEALTHSYNC_WS": str(moved), "HEALTHSYNC_DATA_DIR": "/x/R&D <1>"}, {}):
+            self.run_cmd("bash", SCRIPTS / "ensure_daemon.sh", **env)  # the second time: remembers
+            got = plistlib.loads(plist.read_bytes())["EnvironmentVariables"]
+            self.assertEqual(got["HEALTHSYNC_WS"], str(moved))
+            self.assertEqual(got["HEALTHSYNC_DATA_DIR"], "/x/R&D <1>")
+            self.assertNotIn("HEALTHSYNC_PYTHON", got)
+
 
 class LinuxTimer(Case):
     """Item 10: one timer, whatever recipe was followed before."""
@@ -573,6 +633,15 @@ class LinuxTimer(Case):
         self.assertIn("disable --now openvitals-sync-poller.timer", calls)
         self.assertLess(new, calls.index("disable --now openvitals-sync-poller.timer"))
 
+    def test_same_job_with_more_settings_is_left_alone(self):
+        self.assertNotIn("disable", self.ensure(
+            f"ExecStart=/bin/bash {SCRIPTS}/sync_poller.sh\nEnvironment=HEALTHSYNC_WS={self.ws}\n"
+            "Environment=HEALTHSYNC_PYTHON=/opt/venv/bin/python\n"))
+
+    def test_works_without_the_user_variable(self):
+        del self.env["USER"]
+        self.ensure("")
+
     def test_job_settings_survive_a_new_registration(self):
         self.stub("systemctl", 'case "$*" in *show-environment*) exit ${NOBUS:-0};; esac')
         table = self.tmp / "crontab"
@@ -580,13 +649,18 @@ class LinuxTimer(Case):
         self.stub("crontab", f'if [ "$1" = -l ]; then cat "{table}"; else cat > "{table}.new"; '
                              f'mv "{table}.new" "{table}"; fi')
         unit = self.home / ".config/systemd/user/com.openvitals.sync-poller.service"
-        for nobus, read in (("0", unit.read_text), ("1", table.read_text)):
-            for env in ({"HEALTHSYNC_PYTHON": "/opt/py", "HEALTHSYNC_DATA_DIR": "/d d"}, {}):
-                self.run_cmd("bash", SCRIPTS / "ensure_daemon.sh", NOBUS=nobus, **env)
-            self.assertIn("/opt/py", read())
-            self.assertIn("/d d", read())
-        self.assertIn("0 1 * * * mine", table.read_text())
-        self.assertEqual(table.read_text().count("sync_poller.sh"), 2)
+        ws = self.tmp / "my ws"
+        ws.mkdir()
+        (ws / "relay-config.json").touch()
+        given = {"HEALTHSYNC_PYTHON": "/opt/py", "HEALTHSYNC_DATA_DIR": "/d d", "HEALTHSYNC_WS": str(ws)}
+        # cron first; then a user session exists and systemd takes over from it
+        for nobus, env, read in (("1", given, table.read_text), ("1", {}, table.read_text),
+                                 ("0", {}, unit.read_text), ("0", {}, unit.read_text)):
+            self.run_cmd("bash", SCRIPTS / "ensure_daemon.sh", NOBUS=nobus, **env)
+            for value in given.values():
+                self.assertIn(value, read())
+            self.assertIn("0 1 * * * mine", table.read_text())
+            self.assertEqual(table.read_text().count("sync_poller.sh"), 2 if nobus == "1" else 0)
 
     def test_a_different_job_is_left_alone(self):
         self.assertNotIn("disable", self.ensure(
@@ -693,6 +767,23 @@ class DailyNote(Case):
         status = self.git("status", "--porcelain")
         self.assertIn("?? private.md", status)
         self.assertIn("A  staged.md", status)
+
+    def test_reads_the_folder_the_pollers_write(self):
+        self.put("1", {"day": "2026-01-01", "activity": {"steps": 1}})
+        other = self.tmp / "other"
+        (other / "data").mkdir(parents=True)  # a workspace without keys: the default one is in use
+        self.process(HEALTHSYNC_WS=str(other))
+        self.assertTrue(self.note("2026-01-01").exists())
+
+    def test_works_without_git(self):
+        self.put("1", {"day": "2026-01-01", "activity": {"steps": 1}})
+        tools = self.tmp / "tools"
+        tools.mkdir()
+        for name in ("bash", "date"):
+            (tools / name).symlink_to("/bin/" + name)
+        (tools / "python3").symlink_to(self.bin / "python3")
+        r = self.process(PATH=str(tools))
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_no_vault_no_default(self):
         self.put("1", {"day": "2026-01-01", "activity": {"steps": 1}})

@@ -89,8 +89,8 @@ bash "$SKILL_DIR/scripts/check_token.sh"
 |---|---|---|
 | 0 | Pairing valid, or tokens renewed with the same identity | Nothing. Stop here, do not pair again |
 | 1 | Could not tell (no network, relay error, rate limit) | Try again later. Do **not** pair again |
-| 2 | Not paired on this machine | Continue with Step 2.0 |
-| 3 | The relay has this id with other keys | Tell the user, then continue with Step 2.0 |
+| 2 | Not paired on this machine (or the workspace was moved: set `HEALTHSYNC_WS`) | Continue with Step 2.0 |
+| 3 | The relay has this id with other keys | Tell the user, then continue with Step 2.0, with `--force` in Step 2.1 |
 
 > **Never use `/api/poll-v5` as a probe.** It deletes from the relay what it returns, so a discarded answer is lost health data.
 
@@ -128,10 +128,10 @@ If `grep` printed any line referencing `relay.exaptalabs.com`, delete that line 
 ### Step 2.1 — Generate keys and connect payload
 
 ```bash
-python3 "$SKILL_DIR/scripts/connect_qr_v5.py" --force
+python3 "$SKILL_DIR/scripts/connect_qr_v5.py"
 ```
 
-`--force` creates a new identity. Use it for a first pairing or when Step 2.−1 ended with exit code 3, not to fix a network problem: the phone has to be paired again afterwards. The previous keys are copied to `identity-backup-<date>/` in the workspace, never erased, and still open what was already on its way.
+This creates the keys the first time and reuses them afterwards. Add `--force` (new identity, new keys) only when Step 2.−1 ended with exit code 3, never to fix a network problem: the phone has to be paired again afterwards, and envelopes still on the relay for the old identity are no longer fetched (run `scripts/sync_poller.sh` once before, if its token still works). The previous keys are copied to `identity-backup-<date>/` in the workspace, never erased, and still open what this machine had already fetched.
 
 The script will print a warning banner if `HEALTHSYNC_RELAY_URL` overrides the default — if you see that banner, abort and revisit Step 2.0.
 

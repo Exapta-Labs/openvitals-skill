@@ -23,17 +23,19 @@ PY="${HEALTHSYNC_PYTHON:-python3}"
 WS="${HEALTHSYNC_WS:-$HOME/.openclaw/workspace/healthsync-server}"
 [ -f "$WS/connect-qr.json" ] || WS="$HOME/.openclaw/workspace/healthsync-server"
 
-if [ ! -f "$WS/relay-config.json" ] || [ ! -f "$WS/connect-qr.json" ]; then
-  echo "Not paired yet: relay-config.json or connect-qr.json is missing in $WS"
+if [ ! -f "$WS/connect-qr.json" ]; then
+  echo "Not paired yet: no connect-qr.json in $WS (if the workspace was moved, set HEALTHSYNC_WS)"
   exit 2
 fi
+# With no config at all this is the first registration, which also installs the job.
+SKIP=1; [ -f "$WS/relay-config.json" ] || SKIP=""
 
 cfg() { "$PY" -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2],""))' "$WS/relay-config.json" "$1" 2>/dev/null; }
 RELAY="$(cfg relay_url)"
 TOKEN="$(cfg access_token)"
 
 if [ -z "$RELAY" ] || [ -z "$TOKEN" ]; then
-  HTTP=401   # damaged config: new tokens repair it
+  HTTP=401   # missing or damaged config: new tokens repair it
 else
   HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 -X POST "${RELAY%/}/api/v5-apns" \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}')
@@ -45,8 +47,8 @@ case "$HTTP" in
     exit 0
     ;;
   401)
-    echo "Token rejected. Asking for new tokens with the same identity..."
-    OUT=$(HEALTHSYNC_SKIP_DAEMON=1 "$PY" "$SK/register_v5.py" 2>&1)
+    echo "No valid token. Asking for new tokens with the same identity..."
+    OUT=$(HEALTHSYNC_SKIP_DAEMON=$SKIP "$PY" "$SK/register_v5.py" 2>&1)
     RC=$?
     if [ "$RC" -eq 0 ]; then
       echo "Tokens renewed. The paired phone does not need to do anything."

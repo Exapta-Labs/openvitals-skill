@@ -110,6 +110,17 @@ UNIT
       if systemctl --user enable --now "$LABEL.timer" 2>/dev/null; then
         installed="systemd-user"
         say "systemd-user timer installed and started ($LABEL.timer, every ${INTERVAL_SEC}s)"
+        # Older instructions installed the same job by hand under another name.
+        # Now that ours runs, turn that one off, but only if it is the same job.
+        OLD="openvitals-sync-poller"
+        old_unit="$(systemctl --user cat "$OLD.service" 2>/dev/null || true)"
+        if printf '%s\n' "$old_unit" | grep -qxF "ExecStart=/bin/bash $POLLER" &&
+           printf '%s\n' "$old_unit" | grep -qxF "Environment=HEALTHSYNC_WS=$WS"; then
+          systemctl --user disable --now "$OLD.timer" 2>/dev/null || true
+          say "replaces the older $OLD.timer (same job, now disabled)"
+        elif [ -n "$old_unit" ]; then
+          say "NOTE: $OLD.timer also exists with other settings. Left as is; two pollers would share the queue."
+        fi
       fi
     fi
 
@@ -138,8 +149,7 @@ UNIT
     ;;
 esac
 
-# Diagnosis marker: lets any future session (or Robson) see, without SSH
-# guesswork, whether the poller is actually supervised and by what.
+# Diagnosis marker: lets any future session see, without guesswork, whether the poller is actually supervised and by what.
 printf '{"os":"%s","supervisor":"%s","poller":"%s","interval_sec":%s}\n' \
   "$(uname -s)" "${installed:-none}" "$POLLER" "$INTERVAL_SEC" \
   > "$WS/daemon_state.json" 2>/dev/null || true

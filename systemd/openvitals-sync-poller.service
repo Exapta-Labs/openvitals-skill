@@ -5,7 +5,10 @@
 # interval, and systemd restarts it on the next tick regardless of crashes, so
 # the consumer never silently stays down.
 #
-# Install (per-user, recommended — no root, runs as the agent's user):
+# You normally do not need this file: pairing (scripts/ensure_daemon.sh) installs
+# the same job as com.openvitals.sync-poller. Use one or the other, never both.
+#
+# Manual install (per-user, no root, runs as the agent's user):
 #   mkdir -p ~/.config/systemd/user
 #   cp systemd/openvitals-sync-poller.service ~/.config/systemd/user/
 #   cp systemd/openvitals-sync-poller.timer   ~/.config/systemd/user/

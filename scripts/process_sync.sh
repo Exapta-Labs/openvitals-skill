@@ -80,8 +80,11 @@ def read(path):
     """(day, sort key, {label: value}) or None if there is nothing we know in it."""
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-        # Older records have no day: they were always written to today's note.
-        day = date.fromisoformat(record.get("day") or date.today().isoformat()).isoformat()
+        # Older records have no day: use the date they arrived, which is in the file name.
+        arrived = re.match(r"sync-(\d{4}-\d\d-\d\d)", path.name)
+        day = record.get("day") or (arrived[1] if arrived
+                                    else date.fromtimestamp(path.stat().st_mtime).isoformat())
+        day = date.fromisoformat(day).isoformat()
         values = {}
         for section, (label, _, _, new, old) in METRICS:
             value = None

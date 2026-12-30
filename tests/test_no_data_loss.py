@@ -12,6 +12,7 @@ other host, so no test can reach a real relay or a real scheduler.
 import base64
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -20,6 +21,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -67,7 +69,7 @@ class FakeRelay:
                 self.wfile.write(raw)
 
             def handle_any(self):
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
                 path = self.path.split("?")[0]
                 token = (self.headers.get("Authorization") or "").replace("Bearer ", "")
                 if path in relay.fail:
@@ -81,7 +83,10 @@ class FakeRelay:
                 if path == "/api/v5-apns" and self.command == "POST":
                     ok = token and token == relay.tokens["access"]
                     return self.answer(400 if ok else 401, {"error": "bad_request"})
+                if path == "/api/rotate-v5" and self.command == "POST":
+                    return self.answer(200, {"status": "ok", "new_fingerprint": body["new_fingerprint"]})
                 if path == "/api/register-v5" and self.command == "POST":
+                    relay.registered = body["id"]
                     relay.registrations += 1
                     n = relay.registrations
                     relay.tokens = {"access": f"access-{n}", "poll": f"poll-{n}"}
@@ -226,6 +231,28 @@ class CheckPairing(Case):
         r = self.run_cmd("bash", SCRIPTS / "check_pairing.sh")
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("could not be opened", r.stdout)
+
+    def test_self_check_fails_when_the_fetch_fails(self):
+        self.pair()
+        self.relay.fail = {"/api/poll-v5": (500, {"error": "no"})}
+        r = self.run_cmd("bash", SCRIPTS / "check_pairing.sh")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertNotIn("nothing received yet", r.stdout)
+
+    def test_self_check_ignores_files_that_did_not_come_from_the_relay(self):
+        self.pair()
+        (self.ws / "data").mkdir(exist_ok=True)
+        (self.ws / "data/sync-2026-01-01.json").write_text('{"day": "2026-01-01"}')
+        self.assertIn("nothing received yet", self.run_cmd("bash", SCRIPTS / "check_pairing.sh").stdout)
+
+    def test_self_check_ignores_leftovers_of_another_identity(self):
+        self.pair()
+        self.send("2026-01-01")
+        (self.ws / "pending").mkdir(exist_ok=True)
+        (self.ws / "pending/retry-old.json").write_text(
+            json.dumps({"syncs": [{"data": {"epk": "x", "fingerprint": "f" * 64}}]}))
+        r = self.run_cmd("bash", SCRIPTS / "check_pairing.sh")
+        self.assertEqual(r.returncode, 0, r.stdout)
 
 
 class StaleStateStep(Case):
@@ -372,7 +399,41 @@ class Pollers(Case):
         self.relay.fail = {"/api/poll-v5": (200, b'{"syncs":[{"sync_id":"s-1","da')}
         self.run_cmd("bash", script)
         self.assertEqual(len(self.pending()), 1)
-        self.assertIn(b'"sync_id":"s-1"', self.pending()[0].read_bytes())
+        self.assertIn("s-1", self.pending()[0].read_text())
+
+    @for_each_poller
+    def test_complete_envelopes_of_a_cut_answer_are_saved(self, script):
+        self.send("2026-01-01", "2026-01-02", "2026-01-03")
+        body = json.dumps({"syncs": self.relay.queue}).encode()
+        self.relay.fail = {"/api/poll-v5": (200, body[:-40])}
+        self.run_cmd("bash", script)
+        self.assertEqual(self.saved_days(), ["2026-01-01", "2026-01-02"])
+        self.assertEqual(len(self.pending()), 1)
+
+    @for_each_poller
+    def test_keys_rotated_while_envelopes_were_on_their_way(self, script):
+        self.send("2026-01-01")
+        r = self.run_cmd("python3", SCRIPTS / "rotate_v5.py", "--yes")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.send("2026-01-02")
+        self.run_cmd("bash", script)
+        self.assertEqual(self.saved_days(), ["2026-01-01", "2026-01-02"])
+
+    @for_each_poller
+    def test_new_identity_before_it_is_registered(self, script):
+        self.send("2026-01-01")
+        self.run_cmd("python3", SCRIPTS / "connect_qr_v5.py", "--force")
+        self.run_cmd("bash", script)
+        self.assertEqual(self.saved_days(), ["2026-01-01"])
+
+    @for_each_poller
+    def test_narrow_locale_does_not_duplicate(self, script):
+        for encoding in ("ascii", "iso8859-1"):
+            self.send("2026-01-01" if encoding == "ascii" else "2026-01-02")
+            for _ in range(2):
+                self.run_cmd("bash", script, PYTHONIOENCODING=encoding)
+        self.assertEqual(self.saved_days(), ["2026-01-01", "2026-01-02"])
+        self.assertEqual(self.pending(), [])
 
     @for_each_poller
     def test_relay_errors_leave_nothing_behind(self, script):
@@ -391,10 +452,26 @@ class Pollers(Case):
     def test_the_job_does_not_reload_itself_while_it_heals(self):
         # `launchctl bootout` from inside the job would stop the cycle half way.
         self.pair()
-        self.relay.tokens = {"access": "x", "poll": "y"}
+        for n, name in enumerate(("sync_poller.sh", "poll_and_process_v5.sh"), 2):
+            self.relay.tokens = {"access": "x", "poll": "y"}
+            self.run_cmd("bash", SCRIPTS / name)
+            self.assertEqual(self.relay.registrations, n)
+            self.assertEqual(self.calls.read_text(), "")
+
+    def test_broken_config_is_repaired(self):
+        self.pair()
+        self.send("2026-01-01")
+        (self.ws / "relay-config.json").write_text("")
         self.run_cmd("bash", SCRIPTS / "sync_poller.sh")
-        self.assertEqual(self.relay.registrations, 2)
-        self.assertEqual(self.calls.read_text(), "")
+        self.assertEqual(self.saved_days(), ["2026-01-01"])
+        (self.ws / "relay-config.json").write_text("")
+        self.assertEqual(self.run_cmd("bash", SCRIPTS / "check_token.sh").returncode, 0)
+
+    def test_piped_list_of_syncs_is_accepted(self):
+        self.pair()
+        self.send("2026-01-01")
+        self.run_cmd("python3", SCRIPTS / "decrypt_sync_v5.py", "--poll", stdin=json.dumps(self.relay.queue))
+        self.assertEqual(self.saved_days(), ["2026-01-01"])
 
     def test_body_of_an_interrupted_cycle_is_picked_up(self):
         self.pair()
@@ -448,8 +525,29 @@ class Folders(Case):
         other.mkdir()
         shutil.copy(self.ws / "relay-config.json", other)
         self.send("2026-01-01")
+        self.relay.tokens = {"access": "x", "poll": "y"}  # and the renewed token must reach it
         self.run_cmd("bash", SCRIPTS / "sync_poller.sh", HEALTHSYNC_WS=str(other))
         self.assertEqual(self.saved_days(), ["2026-01-01"])
+
+    def test_pairing_again_in_a_moved_workspace(self):
+        self.pair()
+        moved = self.tmp / "moved"
+        shutil.move(self.ws, moved)
+        env = {"HEALTHSYNC_WS": str(moved)}
+        self.run_cmd("python3", SCRIPTS / "connect_qr_v5.py", "--force", **env)
+        self.run_cmd("python3", SCRIPTS / "register_v5.py", **env)
+        shown = self.run_cmd("python3", SCRIPTS / "connect_hex_v5.py", **env).stdout
+        self.assertIn(self.relay.registered, shown)
+        self.assertEqual(json.loads((moved / "state.json").read_text())["id"], self.relay.registered)
+
+    @unittest.skipUnless(sys.platform == "darwin", "launchd")
+    def test_job_settings_survive_a_new_registration(self):
+        self.pair()
+        plist = self.home / "Library/LaunchAgents/com.openvitals.sync-poller.plist"
+        self.run_cmd("python3", SCRIPTS / "register_v5.py", HEALTHSYNC_PYTHON="/opt/py", HEALTHSYNC_DATA_DIR="/d d")
+        self.run_cmd("python3", SCRIPTS / "register_v5.py")
+        env = plistlib.loads(plist.read_bytes())["EnvironmentVariables"]
+        self.assertEqual((env.get("HEALTHSYNC_PYTHON"), env.get("HEALTHSYNC_DATA_DIR")), ("/opt/py", "/d d"))
 
 
 class LinuxTimer(Case):
@@ -474,6 +572,21 @@ class LinuxTimer(Case):
         new = calls.index("enable --now com.openvitals.sync-poller.timer")
         self.assertIn("disable --now openvitals-sync-poller.timer", calls)
         self.assertLess(new, calls.index("disable --now openvitals-sync-poller.timer"))
+
+    def test_job_settings_survive_a_new_registration(self):
+        self.stub("systemctl", 'case "$*" in *show-environment*) exit ${NOBUS:-0};; esac')
+        table = self.tmp / "crontab"
+        table.write_text("0 1 * * * mine\n")
+        self.stub("crontab", f'if [ "$1" = -l ]; then cat "{table}"; else cat > "{table}.new"; '
+                             f'mv "{table}.new" "{table}"; fi')
+        unit = self.home / ".config/systemd/user/com.openvitals.sync-poller.service"
+        for nobus, read in (("0", unit.read_text), ("1", table.read_text)):
+            for env in ({"HEALTHSYNC_PYTHON": "/opt/py", "HEALTHSYNC_DATA_DIR": "/d d"}, {}):
+                self.run_cmd("bash", SCRIPTS / "ensure_daemon.sh", NOBUS=nobus, **env)
+            self.assertIn("/opt/py", read())
+            self.assertIn("/d d", read())
+        self.assertIn("0 1 * * * mine", table.read_text())
+        self.assertEqual(table.read_text().count("sync_poller.sh"), 2)
 
     def test_a_different_job_is_left_alone(self):
         self.assertNotIn("disable", self.ensure(
@@ -520,6 +633,15 @@ class DailyNote(Case):
         self.process()
         self.assertIn("Passos: 42", self.note("2026-01-01").read_text())
         self.assertIn("Total: 6.5 h", self.note("2026-01-01").read_text())
+
+    def test_old_records_without_a_day_do_not_reach_the_note_of_today(self):
+        (self.data / "processed").mkdir()
+        (self.data / "processed/sync-2020-05-05T10-00-00-000000Z.json").write_text('{"sleep_hours": 3.3}')
+        today = date.today().isoformat()
+        self.put("1", {"day": today, "activity": {"steps": 9}})
+        self.process()
+        self.assertIn("Passos: 9", self.note(today).read_text())
+        self.assertNotIn("3.3", self.note(today).read_text())
 
     def test_unknown_record_is_not_moved_and_writes_no_note(self):
         self.put("1", {"day": "2026-01-01", "something": 1})

@@ -25,8 +25,11 @@ umask 077   # log, heartbeat and data are private to this user
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
 
 [ -f "$CFG" ] || { log "FATAL: $CFG missing — agent not paired (run onboard_v5.py)"; exit 1; }
-RELAY=$("$PY" -c "import json;print(json.load(open('$CFG'))['relay_url'])" 2>/dev/null)
-POLL_TOKEN=$("$PY" -c "import json;print(json.load(open('$CFG'))['poll_token'])" 2>/dev/null)
+load_cfg() {
+  RELAY=$("$PY" -c "import json;print(json.load(open('$CFG'))['relay_url'])" 2>/dev/null)
+  POLL_TOKEN=$("$PY" -c "import json;print(json.load(open('$CFG'))['poll_token'])" 2>/dev/null)
+}
+load_cfg
 
 ## CRITICAL: /api/poll-v5 is DESTRUCTIVE. Each 200 response consumes up to 10
 ## items and the relay deletes them server-side. So:
@@ -45,7 +48,8 @@ poll_call() {
   curl -s -o "$BODY" -w "%{http_code}" -m 25 -H "Authorization: Bearer $POLL_TOKEN" "$RELAY/api/poll-v5" 2>/dev/null
 }
 
-HTTP=$(poll_call)
+# A damaged config (no address or token) is repaired like a dead token.
+if [ -n "$RELAY" ] && [ -n "$POLL_TOKEN" ]; then HTTP=$(poll_call); else HTTP=401; fi
 
 # Self-heal a stale token. Auth is checked BEFORE the relay consumes anything,
 # so a 401/403/404 never costs data. Re-register (keeps identity) and retry once.
@@ -54,7 +58,7 @@ if [ "$HTTP" = "401" ] || [ "$HTTP" = "403" ] || [ "$HTTP" = "404" ]; then
   # Do not reinstall the supervisor from here: on macOS that unloads this very
   # job, which kills the cycle before it polls.
   if HEALTHSYNC_SKIP_DAEMON=1 "$PY" "$SK/register_v5.py" >> "$LOG" 2>&1; then
-    POLL_TOKEN=$("$PY" -c "import json;print(json.load(open('$CFG'))['poll_token'])" 2>/dev/null)
+    load_cfg
     HTTP=$(poll_call)
     log "re-register done, poll-v5 now HTTP $HTTP"
   else

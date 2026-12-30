@@ -55,7 +55,8 @@ attempt_silent_reregister() {
     echo "       Run connect_qr_v5.py + register_v5.py manually." >&2
     return 1
   fi
-  if "$PY" "$SCRIPT_DIR/register_v5.py" >&2; then
+  # The scheduler is not touched: reloading it could stop a cycle in progress.
+  if HEALTHSYNC_SKIP_DAEMON=1 "$PY" "$SCRIPT_DIR/register_v5.py" >&2; then
     load_cfg  # reload new tokens
     echo "[$(date -u +%FT%TZ)] silent re-register OK, new poll_token loaded" >&2
     return 0

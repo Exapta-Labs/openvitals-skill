@@ -131,7 +131,7 @@ If `grep` printed any line referencing `relay.exaptalabs.com`, delete that line 
 python3 "$SKILL_DIR/scripts/connect_qr_v5.py" --force
 ```
 
-`--force` creates a new identity. Use it for a first pairing or when Step 2.−1 ended with exit code 3, not to fix a network problem: the phone has to be paired again afterwards. The previous keys are copied to `identity-backup-<date>/` in the workspace, never erased.
+`--force` creates a new identity. Use it for a first pairing or when Step 2.−1 ended with exit code 3, not to fix a network problem: the phone has to be paired again afterwards. The previous keys are copied to `identity-backup-<date>/` in the workspace, never erased, and still open what was already on its way.
 
 The script will print a warning banner if `HEALTHSYNC_RELAY_URL` overrides the default — if you see that banner, abort and revisit Step 2.0.
 
@@ -255,7 +255,7 @@ What it does (idempotent, safe to schedule):
 4. Writes plaintext JSON to `~/.openclaw/workspace/healthsync-server/data/sync-<UTC time>.json`. What could not be opened stays, still encrypted, in `pending/retry-*.json` and is tried again on every cycle
 5. If `HEALTHSYNC_VAULT_PATH` is set, runs `process_sync.sh` to write one Obsidian note per day of data. Processed files move to `data/processed/`
 
-**Important: `poll-v5` is consumable.** Each call removes the syncs it returns from the relay queue (TTL on the relay side is 24h for the queue and 24h for individual sync records). A manual run next to the background job loses nothing, because both save into the same folder. Two **machines** with the same keys would each get part of the data.
+**Important: `poll-v5` is consumable.** Each call removes the syncs it returns from the relay queue (TTL on the relay side is 24h for the queue and 24h for individual sync records). A manual run next to the background job loses nothing, because both save what they fetch (into the same folder, unless `HEALTHSYNC_DATA_DIR` is set for only one of them). Two **machines** with the same keys would each get part of the data.
 
 You normally do not need to schedule this: pairing installs the background job described below.
 
@@ -416,7 +416,7 @@ signed with the **OLD** signing key (continuity proof) and POSTed to
 `/api/rotate-v5` with `Bearer <access_token>`. On success the relay swaps the
 device's pubkeys+fingerprint (transport tokens unchanged — **do not** re-run
 `register_v5.py`), and appends the cert to an immutable chain. The script then
-overwrites the PEMs and updates `state.json` / `connect-qr.json` /
+copies the old keys to `identity-backup-<date>/`, overwrites the PEMs and updates `state.json` / `connect-qr.json` /
 `relay-config.json` with the new fingerprint.
 
 The paired iOS app catches up on its own via
@@ -460,7 +460,7 @@ npx wrangler kv key list --binding=KV --prefix="queue:"
 npx wrangler kv key list --binding=KV --prefix="v5:device:"
 ```
 
-If you see a `queue:<some_id>` where `<some_id>` is **not** in `v5:device:*` (typically a 32-char hex like `ahs_57b4df9606fc47aba20ca0d6e73badc3`, i.e. a legacy v0.9 `pair_id`), the app is hitting `POST /api/sync` (legacy) instead of `/api/sync-v5`. Dump one of those sync records:
+If you see a `queue:<some_id>` where `<some_id>` is **not** in `v5:device:*` (typically a 32-char hex like `ahs_0123456789abcdef0123456789abcdef`, i.e. a legacy v0.9 `pair_id`), the app is hitting `POST /api/sync` (legacy) instead of `/api/sync-v5`. Dump one of those sync records:
 
 ```bash
 npx wrangler kv key get --binding=KV --text "sync:<legacy_id>:<sync_id>" | jq '{sender_id, recipient_id, "payload.id": .data.id, "payload.v": .data.v}'
@@ -483,7 +483,7 @@ The crypto contract drifted between agent and app. Check:
 1. HKDF salt is exactly UTF-8 of `HealthSync-E2E-v5` — do **not** rename to "OpenVitals-E2E-v5", the app has it hardcoded.
 2. HKDF info is the **agent id** from the connect payload, not the app's id.
 3. `ciphertext` field is `sealedBox.ciphertext || tag` concatenated — not separated.
-4. Agent's `secrets/encryption_private_key_v5.pem` matches the `enc.publicKeyBase64` the app used. If you ran `connect_qr_v5.py --force` after the user paired, the phone still seals with the previous keys: put back the files from the latest `identity-backup-<date>/`, or redo Step 2.
+4. Agent's `secrets/encryption_private_key_v5.pem` matches the `enc.publicKeyBase64` the app used. If you ran `connect_qr_v5.py --force` after the user paired, the phone still seals with the previous keys. `decrypt_sync_v5.py` opens those with the copy in `identity-backup-<date>/`, but redo Step 2.
 
 What could not be opened is not lost: it stays in `pending/` and is tried again on every cycle. Once you are sure a `retry-*.json` can never be opened (its keys are gone), you may delete that file.
 
@@ -501,7 +501,7 @@ python3 "$SKILL_DIR/scripts/register_v5.py"
 
 ### "cannot decrypt on this machine" in `sync_poller.log`
 
-The poller found out before fetching that it could not open the envelopes, so it left them on the relay, which keeps them for up to 24 hours. The line above says why: most often the `cryptography` package is missing in the `python3` the job uses (common after Homebrew updates Python). Install it (§ 1), or set `HEALTHSYNC_PYTHON`. For days already expired, the user can send them again with **Sync History** in the app.
+The poller found out before fetching that it could not open the envelopes, so it left them on the relay, which keeps them for up to 24 hours. The line above says why: most often the `cryptography` package is missing in the `python3` the job uses (common after Homebrew updates Python). Install it (§ 1), or point the job at the right Python: `HEALTHSYNC_PYTHON=/path/to/python3 bash "$SKILL_DIR/scripts/ensure_daemon.sh"`. For days already expired, the user can send them again with **Sync History** in the app.
 
 ### Rate limited (HTTP 429)
 
@@ -525,7 +525,7 @@ Every `/api/register-v5` call mints fresh tokens. If both the agent and the app 
 | `…/secrets/encryption_private_key_v5.pem` | local | X25519 private — **never** copy, share, or commit |
 | `…/data/sync-*.json` | local | Decrypted plaintext syncs, one file per day received |
 | `…/pending/` | local | Fetched bodies not saved yet, still encrypted. Emptied by the pollers |
-| `…/identity-backup-*/` | local | Previous keys, copied by `connect_qr_v5.py --force`. As secret as `secrets/` |
+| `…/identity-backup-*/` | local | Previous keys, copied by `connect_qr_v5.py --force` and `rotate_v5.py`, used to open what was sealed with them. As secret as `secrets/` |
 
 ## 8. Environment variables
 
@@ -533,12 +533,12 @@ Every `/api/register-v5` call mints fresh tokens. If both the agent and the app 
 |----------|---------|---------|
 | `SKILL_DIR` | — | Path to this skill folder (set in shell rc) |
 | `HEALTHSYNC_RELAY_URL` | `https://healthsync.hal9000bot.com` | Relay base URL; passed through to `connect_qr_v5.py` and `generate_pairing.sh` |
-| `HEALTHSYNC_WS` | `~/.openclaw/workspace/healthsync-server` | Workspace used by the pollers, the checks and `register_v5.py`, if the keys are there (otherwise the default folder is used). The scripts that create keys always write to the default folder: to use another one, pair first, then move the folder and run `ensure_daemon.sh` with this variable set |
-| `HEALTHSYNC_PYTHON` | `python3` | Python used by the shell scripts, if `cryptography` lives in another one |
+| `HEALTHSYNC_WS` | `~/.openclaw/workspace/healthsync-server` | Workspace, used if the keys are there; otherwise the default folder is. A first pairing always happens in the default folder: to use another one, pair, move the folder, and run `ensure_daemon.sh` with this variable set |
+| `HEALTHSYNC_PYTHON` | `python3` | Python that has `cryptography`, if it is not `python3`. For the background job, run `ensure_daemon.sh` once with it set: the job keeps it from then on |
 | `HEALTHSYNC_VAULT_PATH` | — | Obsidian vault root for `process_sync.sh` to write daily notes. Required by that script |
 | `HEALTHSYNC_PORT` | `18801` | LAN-only local server (optional, not part of relay flow) |
 | `HEALTHSYNC_TOKEN` | (empty) | Bearer token for LAN local server |
-| `HEALTHSYNC_DATA_DIR` | `<workspace>/data` | Where decrypted syncs land. The background job does not read your shell's rc file: it uses the default unless you add the variable to its definition |
+| `HEALTHSYNC_DATA_DIR` | `<workspace>/data` | Where decrypted syncs land. For the background job, run `ensure_daemon.sh` once with it set: the job keeps it from then on |
 
 ## 9. Health data schema (after decrypt)
 

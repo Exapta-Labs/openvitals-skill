@@ -21,12 +21,12 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-DEFAULT_DIR = Path.home() / ".openclaw" / "workspace" / "healthsync-server"
-BASE_DIR = Path(os.environ.get("HEALTHSYNC_WS") or DEFAULT_DIR)
-if not (BASE_DIR / "connect-qr.json").exists():
-    BASE_DIR = DEFAULT_DIR
+from workspace import workspace
+
+BASE_DIR = workspace()
 CONNECT_JSON = BASE_DIR / "connect-qr.json"
 CONFIG_FILE = BASE_DIR / "relay-config.json"
 
@@ -97,24 +97,28 @@ def main():
     print(f"Poll token:   {poll_token[:15]}...")
 
     # 3. Save to relay-config.json
-    config = {}
-    if CONFIG_FILE.exists():
-        with open(CONFIG_FILE) as f:
-            config = json.load(f)
-
-    config.update({
-        "relay_url": relay_url,
-        "id": agent_id,
-        "fingerprint": fingerprint,
-        "access_token": access_token,
-        "poll_token": poll_token,
-    })
-
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(config, f, indent=2)
-
-    os.chmod(CONFIG_FILE, 0o600)
+    targets = [CONFIG_FILE]
+    # A workspace that has the config but not the keys: its poller reads that copy.
+    custom = Path(os.environ.get("HEALTHSYNC_WS") or BASE_DIR) / "relay-config.json"
+    if custom != CONFIG_FILE and custom.exists():
+        targets.append(custom)
+    for target in targets:
+        try:
+            config = json.loads(target.read_text())
+        except (OSError, ValueError):
+            config = {}  # missing or damaged: everything it needs is below
+        config.update({
+            "relay_url": relay_url,
+            "id": agent_id,
+            "fingerprint": fingerprint,
+            "access_token": access_token,
+            "poll_token": poll_token,
+        })
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")  # 0600
+        with os.fdopen(fd, "w") as f:
+            json.dump(config, f, indent=2)
+        os.replace(tmp, target)
 
     print(f"\n✅ Saved to {CONFIG_FILE}")
 
@@ -127,7 +131,8 @@ def main():
     ensure = Path(__file__).resolve().parent / "ensure_daemon.sh"
     try:
         r = subprocess.run(
-            ["bash", str(ensure)], capture_output=True, text=True, timeout=60
+            ["bash", str(ensure)], capture_output=True, text=True, timeout=60,
+            env={**os.environ, "HEALTHSYNC_WS": str(targets[-1].parent)},
         )
         out = (r.stdout or r.stderr).strip()
         if out:

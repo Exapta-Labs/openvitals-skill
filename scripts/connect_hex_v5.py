@@ -18,9 +18,10 @@ No private keys are included in the output.
 
 import json
 import sys
-from pathlib import Path
 
-BASE_DIR = Path.home() / ".openclaw" / "workspace" / "healthsync-server"
+from workspace import workspace
+
+BASE_DIR = workspace()
 CONNECT_JSON = BASE_DIR / "connect-qr.json"
 STATE_FILE = BASE_DIR / "state.json"
 

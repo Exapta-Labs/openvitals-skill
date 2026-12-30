@@ -40,6 +40,8 @@ import sys
 import time
 from pathlib import Path
 
+from workspace import keep_old_identity, workspace
+
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
         Ed25519PrivateKey,
@@ -53,12 +55,7 @@ except ImportError:
     sys.exit(1)
 
 # Base dir — overridable for disposable test identities.
-BASE_DIR = Path(
-    os.environ.get(
-        "OPENVITALS_BASE_DIR",
-        str(Path.home() / ".openclaw" / "workspace" / "healthsync-server"),
-    )
-)
+BASE_DIR = Path(os.environ.get("OPENVITALS_BASE_DIR") or workspace())
 SECRETS_DIR = BASE_DIR / "secrets"
 STATE_FILE = BASE_DIR / "state.json"
 CONFIG_FILE = BASE_DIR / "relay-config.json"
@@ -217,6 +214,8 @@ def main() -> None:
 
     # 6. Persist new keys + state. Write keys ONLY after the relay accepted, so a
     #    rejected rotation never strands us with keys the relay doesn't know.
+    #    The old keys are copied first: envelopes sealed with them are on their way.
+    keep_old_identity(BASE_DIR)
     SECRETS_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(SECRETS_DIR, 0o700)
     SIG_KEY_PATH.write_bytes(

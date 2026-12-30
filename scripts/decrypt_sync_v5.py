@@ -53,6 +53,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from workspace import BACKUP_PREFIX, KEY_NAME, workspace
+
 try:
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -61,13 +63,8 @@ try:
 except ImportError:
     X25519PrivateKey = None  # reported by require_crypto(), after a piped body is safe on disk
 
-# Paths. HEALTHSYNC_WS counts only if the keys are really there: installations
-# that set it while the keys stayed in the default folder must go on working.
-DEFAULT_DIR = Path.home() / ".openclaw" / "workspace" / "healthsync-server"
-KEY_NAME = Path("secrets") / "encryption_private_key_v5.pem"
-BASE_DIR = Path(os.environ.get("HEALTHSYNC_WS") or DEFAULT_DIR)
-if not (BASE_DIR / KEY_NAME).exists() and (DEFAULT_DIR / KEY_NAME).exists():
-    BASE_DIR = DEFAULT_DIR
+# Paths
+BASE_DIR = workspace()
 STATE_FILE = BASE_DIR / "state.json"
 DATA_DIR = Path(os.environ.get("HEALTHSYNC_DATA_DIR") or BASE_DIR / "data")
 PENDING_DIR = BASE_DIR / "pending"
@@ -100,12 +97,28 @@ def load_private_key() -> "X25519PrivateKey":
         print("Run onboard_v5.py first.", file=sys.stderr)
         sys.exit(1)
 
-    pem_data = PRIVATE_KEY_FILE.read_bytes()
-    private_key = serialization.load_pem_private_key(pem_data, password=None)
+    private_key = serialization.load_pem_private_key(PRIVATE_KEY_FILE.read_bytes(), password=None)
     if not isinstance(private_key, X25519PrivateKey):
         print("ERROR: Key is not X25519", file=sys.stderr)
         sys.exit(1)
     return private_key
+
+
+def identity_for(envelope: dict, private_key, state: dict):
+    """
+    The current identity, or the replaced one this envelope was sealed for: it
+    may have been on its way when the keys changed (rotation or new pairing).
+    """
+    wanted = (envelope.get("id"), envelope.get("fingerprint"))
+    if wanted != (state.get("id"), state.get("fingerprint")):
+        for folder in sorted(BASE_DIR.glob(BACKUP_PREFIX + "*"), reverse=True):
+            try:
+                old = json.loads((folder / "state.json").read_text())
+                if wanted == (old.get("id"), old.get("fingerprint")):
+                    return serialization.load_pem_private_key((folder / KEY_NAME).read_bytes(), password=None), old
+            except (OSError, ValueError):
+                continue
+    return private_key, state
 
 
 def load_state() -> dict:
@@ -221,17 +234,49 @@ def process_syncs(syncs: list, private_key: "X25519PrivateKey", state: dict, lab
                 if not isinstance(env, dict):
                     raise ValueError("not an envelope")
                 encrypted = "epk" in env
-                plaintext = decrypt_envelope(env, private_key, state) if encrypted else json.dumps(env).encode()
+                plaintext = (decrypt_envelope(env, *identity_for(env, private_key, state))
+                             if encrypted else json.dumps(env).encode())
                 filepath, data = save_sync(plaintext)
-                count += 1
-                day = data.get("day", "?") if isinstance(data, dict) else "?"
-                print(f"{label} {i+1}.{j+1}: {'decrypted' if encrypted else 'plaintext'} → {filepath} (day: {day})")
             except Exception as e:
                 bad.append(env)
                 print(f"{label} {i+1}.{j+1}: FAILED — {type(e).__name__}: {e}", file=sys.stderr)
+                continue
+            count += 1  # saved: nothing below may send it back to pending/
+            day = data.get("day", "?") if isinstance(data, dict) else "?"
+            print(f"{label} {i+1}.{j+1}: {'decrypted' if encrypted else 'plaintext'} → {filepath} (day: {day})")
+            if encrypted and env.get("fingerprint") == state.get("fingerprint"):
+                # Proof, for check_pairing.sh, that the current pairing works end to end.
+                (PENDING_DIR / ".last-decrypted").write_text(str(state.get("fingerprint")))
         if bad:
             failed.append({**sync, "data": {"envelopes": bad}} if isinstance(sync, dict) else sync)
     return count, failed
+
+
+def read_syncs(raw: bytes):
+    """
+    The syncs in a poll answer, or None if this is no such thing. From an answer
+    cut in the middle, every complete sync, plus the broken end as a string.
+    """
+    text = raw.decode("utf-8", "replace")
+    try:
+        answer = json.loads(text)
+        syncs = answer.get("syncs") if isinstance(answer, dict) else answer
+        return syncs if isinstance(syncs, list) else None
+    except ValueError:
+        pass
+    start = text.find("[", text.find('"syncs"'))
+    if '"syncs"' not in text or start < 0:
+        return None
+    syncs, rest = [], text[start + 1:].lstrip(", \r\n\t")
+    while rest:
+        try:
+            sync, end = json.JSONDecoder().raw_decode(rest)
+        except ValueError:
+            syncs.append(rest)
+            break
+        syncs.append(sync)
+        rest = rest[end:].lstrip(", \r\n\t")
+    return syncs
 
 
 def process_pending(private_key: "X25519PrivateKey", state: dict):
@@ -253,25 +298,18 @@ def process_pending(private_key: "X25519PrivateKey", state: dict):
                 continue
             is_retry = path.name.startswith("retry-")
             raw = path.read_bytes()
-            try:
-                syncs = json.loads(raw)["syncs"]
-                if not isinstance(syncs, list):
-                    raise ValueError("'syncs' is not a list")
-            except (ValueError, KeyError, TypeError) as e:
-                if b'"syncs"' not in raw:  # empty, or an error page: there is no envelope in it
-                    if raw:
-                        print(f"Ignored an answer that is not from the relay ({len(raw)} bytes)", file=sys.stderr)
-                    path.unlink()
-                elif not is_retry:
-                    new_failures += 1
-                    kept = new_path(PENDING_DIR, "retry")
-                    path.rename(kept)
-                    print(f"FAILED — incomplete answer ({e}), kept in {kept}", file=sys.stderr)
+            syncs = read_syncs(raw)
+            if syncs is None:
+                if b'"syncs"' in raw or b'"epk"' in raw:
+                    continue  # unreadable, but there is something of ours in it: keep
+                if raw:  # an error page: there is no envelope in it
+                    print(f"Ignored an answer that is not from the relay ({len(raw)} bytes)", file=sys.stderr)
+                path.unlink()
                 continue
 
             stderr = sys.stderr
             if is_retry:
-                sys.stderr = open(os.devnull, "w")
+                sys.stderr = open(os.devnull, "w", encoding="utf-8")
             try:
                 count, failed = process_syncs(syncs, private_key, state, "Retry" if is_retry else "Sync")
             finally:

@@ -28,12 +28,16 @@ if [ ! -f "$WS/relay-config.json" ] || [ ! -f "$WS/connect-qr.json" ]; then
   exit 2
 fi
 
-cfg() { "$PY" -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2],""))' "$WS/relay-config.json" "$1"; }
-RELAY="$(cfg relay_url)" || exit 1
-TOKEN="$(cfg access_token)" || exit 1
+cfg() { "$PY" -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2],""))' "$WS/relay-config.json" "$1" 2>/dev/null; }
+RELAY="$(cfg relay_url)"
+TOKEN="$(cfg access_token)"
 
-HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 -X POST "${RELAY%/}/api/v5-apns" \
+if [ -z "$RELAY" ] || [ -z "$TOKEN" ]; then
+  HTTP=401   # damaged config: new tokens repair it
+else
+  HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 -X POST "${RELAY%/}/api/v5-apns" \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{}')
+fi
 
 case "$HTTP" in
   400)

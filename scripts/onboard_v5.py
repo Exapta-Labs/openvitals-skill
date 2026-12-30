@@ -27,8 +27,8 @@ import secrets
 import shutil
 import subprocess
 import sys
-import time
-from pathlib import Path
+
+from workspace import keep_old_identity, workspace
 
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -40,7 +40,7 @@ except ImportError:
     sys.exit(1)
 
 # Paths
-BASE_DIR = Path.home() / ".openclaw" / "workspace" / "healthsync-server"
+BASE_DIR = workspace()
 SECRETS_DIR = BASE_DIR / "secrets"
 STATE_FILE = BASE_DIR / "state.json"
 REG_JSON_FILE = BASE_DIR / "registration-qr.json"
@@ -70,24 +70,9 @@ def save_state(state: dict):
         json.dump(state, f, indent=2)
 
 
-def keep_old_identity():
-    """New keys never overwrite the old ones: whoever is paired depends on them."""
-    old = [p for p in BASE_DIR.glob("*.json") if p.name in (
-        "state.json", "connect-qr.json", "registration-qr.json", "relay-config.json")]
-    old += [p for p in (SECRETS_DIR / "signing_private_key_v5.pem",
-                        SECRETS_DIR / "encryption_private_key_v5.pem") if p.exists()]
-    if not any(p.suffix == ".pem" for p in old):
-        return
-    folder = BASE_DIR / time.strftime("identity-backup-%Y%m%d-%H%M%S")
-    (folder / "secrets").mkdir(parents=True, mode=0o700)
-    for p in old:
-        shutil.copy2(p, folder / p.relative_to(BASE_DIR))
-    print(f"Previous identity copied to {folder}")
-
-
 def generate_keys():
     """Generate Ed25519 + X25519 keypairs."""
-    keep_old_identity()
+    keep_old_identity(BASE_DIR)
     SECRETS_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(SECRETS_DIR, 0o700)
 

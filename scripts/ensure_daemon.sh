@@ -21,9 +21,24 @@ say() { printf 'ensure_daemon: %s\n' "$*"; }
 mkdir -p "$WS" 2>/dev/null || true
 installed=""   # which supervisor got set up (launchd|systemd-user|cron); empty = none
 
+# Optional settings of the job. Given now, or else the ones it already has:
+# pairing again must not erase them.
+PY_SET="${HEALTHSYNC_PYTHON:-}"
+DATA_SET="${HEALTHSYNC_DATA_DIR:-}"
+
 case "$(uname -s)" in
   Darwin)
     PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+    plist_env() { /usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$1" "$PLIST" 2>/dev/null || true; }
+    if [ -f "$PLIST" ]; then
+      PY_SET="${PY_SET:-$(plist_env HEALTHSYNC_PYTHON)}"
+      DATA_SET="${DATA_SET:-$(plist_env HEALTHSYNC_DATA_DIR)}"
+    fi
+    EXTRA=""
+    [ -z "$PY_SET" ] || EXTRA="$EXTRA
+    <key>HEALTHSYNC_PYTHON</key><string>$PY_SET</string>"
+    [ -z "$DATA_SET" ] || EXTRA="$EXTRA
+    <key>HEALTHSYNC_DATA_DIR</key><string>$DATA_SET</string>"
     mkdir -p "$HOME/Library/LaunchAgents"
     cat > "$PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -39,7 +54,7 @@ case "$(uname -s)" in
   <dict>
     <key>HOME</key><string>$HOME</string>
     <key>HEALTHSYNC_WS</key><string>$WS</string>
-    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>$EXTRA
   </dict>
   <key>StandardOutPath</key><string>$WS/sync_poller.out.log</string>
   <key>StandardErrorPath</key><string>$WS/sync_poller.err.log</string>
@@ -81,6 +96,14 @@ PLIST
     if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
       UD="$HOME/.config/systemd/user"
       mkdir -p "$UD"
+      unit_env() { sed -n "s/^Environment=\"$1=\(.*\)\"\$/\1/p" "$UD/$LABEL.service" 2>/dev/null | head -1; }
+      PY_SET="${PY_SET:-$(unit_env HEALTHSYNC_PYTHON)}"
+      DATA_SET="${DATA_SET:-$(unit_env HEALTHSYNC_DATA_DIR)}"
+      EXTRA=""
+      [ -z "$PY_SET" ] || EXTRA="$EXTRA
+Environment=\"HEALTHSYNC_PYTHON=$PY_SET\""
+      [ -z "$DATA_SET" ] || EXTRA="$EXTRA
+Environment=\"HEALTHSYNC_DATA_DIR=$DATA_SET\""
       cat > "$UD/$LABEL.service" <<UNIT
 [Unit]
 Description=Open Vitals relay sync poller (one cycle)
@@ -90,7 +113,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/bin/bash $POLLER
-Environment=HEALTHSYNC_WS=$WS
+Environment=HEALTHSYNC_WS=$WS$EXTRA
 TimeoutStartSec=90
 UNIT
       cat > "$UD/$LABEL.timer" <<UNIT
@@ -128,9 +151,15 @@ UNIT
     if [ -z "$installed" ] && command -v crontab >/dev/null 2>&1; then
       mins=$(( INTERVAL_SEC / 60 )); [ "$mins" -lt 1 ] && mins=1
       CRONLOG="$WS/sync_poller.cron.log"
+      cron_env() { crontab -l 2>/dev/null | grep "# $LABEL" | sed -n "s/.*$1='\([^']*\)'.*/\1/p" | head -1; }
+      PY_SET="${PY_SET:-$(cron_env HEALTHSYNC_PYTHON)}"
+      DATA_SET="${DATA_SET:-$(cron_env HEALTHSYNC_DATA_DIR)}"
+      EXTRA=""
+      [ -z "$PY_SET" ] || EXTRA="$EXTRA HEALTHSYNC_PYTHON='$PY_SET'"
+      [ -z "$DATA_SET" ] || EXTRA="$EXTRA HEALTHSYNC_DATA_DIR='$DATA_SET'"
       # Interval line + an @reboot catch-up, both tagged so we can replace them idempotently.
-      interval_line="*/$mins * * * * HEALTHSYNC_WS='$WS' XDG_RUNTIME_DIR='$XDG_RUNTIME_DIR' /bin/bash '$POLLER' >> '$CRONLOG' 2>&1 # $LABEL"
-      reboot_line="@reboot HEALTHSYNC_WS='$WS' /bin/bash '$POLLER' >> '$CRONLOG' 2>&1 # $LABEL"
+      interval_line="*/$mins * * * * HEALTHSYNC_WS='$WS' XDG_RUNTIME_DIR='$XDG_RUNTIME_DIR'$EXTRA /bin/bash '$POLLER' >> '$CRONLOG' 2>&1 # $LABEL"
+      reboot_line="@reboot HEALTHSYNC_WS='$WS'$EXTRA /bin/bash '$POLLER' >> '$CRONLOG' 2>&1 # $LABEL"
       if { crontab -l 2>/dev/null | grep -v "# $LABEL"; printf '%s\n%s\n' "$interval_line" "$reboot_line"; } | crontab - 2>/dev/null; then
         installed="cron"
         say "cron entry installed (every ${mins}min + @reboot) — headless-safe fallback"

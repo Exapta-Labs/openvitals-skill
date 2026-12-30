@@ -131,7 +131,7 @@ If `grep` printed any line referencing `relay.exaptalabs.com`, delete that line 
 python3 "$SKILL_DIR/scripts/connect_qr_v5.py"
 ```
 
-This creates the keys the first time and reuses them afterwards. Add `--force` (new identity, new keys) only when Step 2.−1 ended with exit code 3, never to fix a network problem: the phone has to be paired again afterwards, and envelopes still on the relay for the old identity are no longer fetched (run `scripts/sync_poller.sh` once before, if its token still works). The previous keys are copied to `identity-backup-<date>/` in the workspace, never erased, and still open what this machine had already fetched.
+This creates the keys the first time and reuses them afterwards. Add `--force` (new identity, new keys) only when Step 2.−1 ended with exit code 3 or this command says that the private key is missing, never to fix a network problem: the phone has to be paired again afterwards, and envelopes still on the relay for the old identity are no longer fetched (run `scripts/sync_poller.sh` once before, if its token still works). The previous keys are copied to `identity-backup-<date>/` in the workspace, never erased, and still open what this machine had already fetched.
 
 The script will print a warning banner if `HEALTHSYNC_RELAY_URL` overrides the default — if you see that banner, abort and revisit Step 2.0.
 
@@ -318,7 +318,7 @@ This is what pairing already runs. The job is called `com.openvitals.sync-poller
 Earlier versions of this page installed the same job by hand as
 `openvitals-sync-poller` (the templates in `systemd/`). That one keeps working;
 the next `ensure_daemon.sh` replaces it if it runs the same script on the same
-workspace. Do not install both.
+workspace and has no other setting of its own (otherwise turn one of the two off yourself). Do not install both.
 
 Config knobs (env): `HEALTHSYNC_WS` (workspace dir, see § 8), `HEALTHSYNC_POLLER_LOG`, `HEALTHSYNC_PYTHON`. The script self-references its
 own `scripts/` dir, so the clone can live anywhere. A healthy idle cycle logs

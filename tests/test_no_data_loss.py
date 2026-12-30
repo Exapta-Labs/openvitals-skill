@@ -318,6 +318,23 @@ class StaleStateStep(Case):
         self.assertEqual(self.identity(), before)
         self.assertTrue((self.ws / "relay-config.json").exists())
 
+    def test_missing_state_does_not_make_a_new_identity(self):
+        self.pair()
+        before = self.identity()
+        (self.ws / "state.json").unlink()
+        self.assertEqual(self.run_cmd("python3", SCRIPTS / "connect_qr_v5.py").returncode, 0)
+        after = self.identity()
+        self.assertEqual(json.loads(after.pop("state.json")), json.loads(before.pop("state.json")))
+        self.assertEqual(after, before)
+
+    def test_missing_private_key_is_not_hidden(self):
+        self.pair()
+        (self.ws / "secrets/encryption_private_key_v5.pem").unlink()
+        r = self.run_cmd("python3", SCRIPTS / "connect_qr_v5.py")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--force", r.stdout)
+        self.assertEqual(self.run_cmd("python3", SCRIPTS / "connect_qr_v5.py", "--force").returncode, 0)
+
     def test_never_paired(self):
         self.assertEqual(self.step().returncode, 2)
 
@@ -644,6 +661,7 @@ class LinuxTimer(Case):
 
     def test_job_settings_survive_a_new_registration(self):
         self.stub("systemctl", 'case "$*" in *show-environment*) exit ${NOBUS:-0};; esac')
+        self.stub("loginctl", 'case "$*" in show-user*) echo "Linger=${LINGER:-yes}";; esac')
         table = self.tmp / "crontab"
         table.write_text("0 1 * * * mine\n")
         self.stub("crontab", f'if [ "$1" = -l ]; then cat "{table}"; else cat > "{table}.new"; '
@@ -654,7 +672,14 @@ class LinuxTimer(Case):
         (ws / "relay-config.json").touch()
         given = {"HEALTHSYNC_PYTHON": "/opt/py", "HEALTHSYNC_DATA_DIR": "/d d", "HEALTHSYNC_WS": str(ws)}
         # cron first; then a user session exists and systemd takes over from it
-        for nobus, env, read in (("1", given, table.read_text), ("1", {}, table.read_text),
+        # (but only if it can go on after logout: linger).
+        unit.parent.mkdir(parents=True)
+        unit.write_text('Environment="HEALTHSYNC_PYTHON=/left/over"\n')
+        self.run_cmd("bash", SCRIPTS / "ensure_daemon.sh", NOBUS="1", **given)
+        self.run_cmd("bash", SCRIPTS / "ensure_daemon.sh", LINGER="no")
+        self.assertEqual(table.read_text().count("sync_poller.sh"), 2)
+        self.assertIn("/opt/py", table.read_text())
+        for nobus, env, read in (("1", {}, table.read_text),
                                  ("0", {}, unit.read_text), ("0", {}, unit.read_text)):
             self.run_cmd("bash", SCRIPTS / "ensure_daemon.sh", NOBUS=nobus, **env)
             for value in given.values():

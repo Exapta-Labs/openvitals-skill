@@ -25,7 +25,7 @@ import shutil
 import subprocess
 import sys
 
-from workspace import keep_old_identity, workspace
+from workspace import KEY_NAME, keep_old_identity, workspace
 
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -63,6 +63,16 @@ def load_state() -> dict:
             state = json.load(f)
         if state.get("version") == 5 and "id" in state:
             return state
+    if CONNECT_JSON.exists() and not FORCE:  # the same identity, in the other file
+        with open(CONNECT_JSON) as f:
+            payload = json.load(f)
+        return {
+            "version": 5,
+            "id": payload["id"],
+            "fingerprint": payload["fingerprint"],
+            "sig_pub_b64": payload["sig"]["publicKeyBase64"],
+            "enc_pub_b64": payload["enc"]["publicKeyBase64"],
+        }
     return {}
 
 
@@ -140,6 +150,11 @@ def main():
 
     # Reuse existing keys if available
     if state.get("version") == 5 and not FORCE:
+        if not (BASE_DIR / KEY_NAME).exists():
+            print(f"ERROR: this identity exists, but its private key is missing ({BASE_DIR / KEY_NAME}).")
+            print("Restore it (look in identity-backup-*/), or create a new identity with --force and pair again.")
+            sys.exit(1)
+        save_state(state)
         agent_id = state["id"]
         sig_pub, enc_pub = load_existing_keys(state)
         fingerprint = state["fingerprint"]

@@ -20,14 +20,19 @@ INTERVAL_SEC="${HEALTHSYNC_POLL_INTERVAL:-300}"
 say() { printf 'ensure_daemon: %s\n' "$*"; }
 xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
 
+own_cron() { crontab -l 2>/dev/null | grep -q "# $LABEL"; }
+
 # The value that setting $1 has in the job as it is installed now, if any.
 job_setting() {
   local v=""
   if [ "$(uname -s)" = Darwin ]; then
     v=$(/usr/libexec/PlistBuddy -c "Print :EnvironmentVariables:$1" "$PLIST" 2>/dev/null) || v=""
   else
-    v=$(sed -n "s/^Environment=\"\{0,1\}$1=\([^\"]*\)\"\{0,1\}\$/\1/p" "$UD/$LABEL.service" 2>/dev/null | head -1)
-    [ -n "$v" ] || v=$(crontab -l 2>/dev/null | grep "# $LABEL" | sed -n "s/.*$1='\([^']*\)'.*/\1/p" | head -1)
+    if own_cron; then  # the active one: systemd removes it when it takes over
+      v=$(crontab -l 2>/dev/null | grep "# $LABEL" | sed -n "s/.*$1='\([^']*\)'.*/\1/p" | head -1)
+    else
+      v=$(sed -n "s/^Environment=\"\{0,1\}$1=\([^\"]*\)\"\{0,1\}\$/\1/p" "$UD/$LABEL.service" 2>/dev/null | head -1)
+    fi
   fi
   printf '%s' "$v"
 }
@@ -106,7 +111,12 @@ PLIST
     export XDG_RUNTIME_DIR
     loginctl enable-linger "${USER:-$(id -un)}" 2>/dev/null || true
 
-    if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    # Without linger a user timer stops at logout. If cron already does the job
+    # around the clock, keep cron.
+    linger="$(loginctl show-user "${USER:-$(id -un)}" -p Linger 2>/dev/null || true)"
+    if own_cron && [ "$linger" != "Linger=yes" ]; then
+      say "cron keeps the job (a user timer would stop at logout)"
+    elif command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
       mkdir -p "$UD"
       EXTRA=""
       [ -z "$PY_SET" ] || EXTRA="$EXTRA
@@ -143,7 +153,7 @@ UNIT
         installed="systemd-user"
         say "systemd-user timer installed and started ($LABEL.timer, every ${INTERVAL_SEC}s)"
         # It takes over from the cron fallback of an earlier run without a session.
-        if crontab -l 2>/dev/null | grep -q "# $LABEL"; then
+        if own_cron; then
           crontab -l 2>/dev/null | grep -v "# $LABEL" | crontab - 2>/dev/null && say "cron entry removed"
         fi
         # Older instructions installed the same job by hand under another name.

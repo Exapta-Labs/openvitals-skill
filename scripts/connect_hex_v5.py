@@ -83,7 +83,7 @@ def main():
     print("=" * 70)
     print()
     print("→ Send the CONNECT_HEX line above to the user.")
-    print("→ User: Open Vitals → Connect → Paste hex → confirm.")
+    print("→ User: Open Vitals → My own AI agent → Hex Key (or Settings → Connect an assistant or agent → Connect Manually).")
 
 
 if __name__ == "__main__":

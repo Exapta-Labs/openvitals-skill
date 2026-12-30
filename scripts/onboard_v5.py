@@ -27,6 +27,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 try:
@@ -35,7 +36,7 @@ try:
     from cryptography.hazmat.primitives import serialization
 except ImportError:
     print("ERROR: 'cryptography' package required.")
-    print("Install: pip3 install cryptography")
+    print("Install: python3 -m pip install --user cryptography (add --break-system-packages if it answers 'externally-managed-environment')")
     sys.exit(1)
 
 # Paths
@@ -69,8 +70,24 @@ def save_state(state: dict):
         json.dump(state, f, indent=2)
 
 
+def keep_old_identity():
+    """New keys never overwrite the old ones: whoever is paired depends on them."""
+    old = [p for p in BASE_DIR.glob("*.json") if p.name in (
+        "state.json", "connect-qr.json", "registration-qr.json", "relay-config.json")]
+    old += [p for p in (SECRETS_DIR / "signing_private_key_v5.pem",
+                        SECRETS_DIR / "encryption_private_key_v5.pem") if p.exists()]
+    if not any(p.suffix == ".pem" for p in old):
+        return
+    folder = BASE_DIR / time.strftime("identity-backup-%Y%m%d-%H%M%S")
+    (folder / "secrets").mkdir(parents=True, mode=0o700)
+    for p in old:
+        shutil.copy2(p, folder / p.relative_to(BASE_DIR))
+    print(f"Previous identity copied to {folder}")
+
+
 def generate_keys():
     """Generate Ed25519 + X25519 keypairs."""
+    keep_old_identity()
     SECRETS_DIR.mkdir(parents=True, exist_ok=True)
     os.chmod(SECRETS_DIR, 0o700)
 
@@ -151,6 +168,7 @@ def generate_qr(json_str: str):
 
 
 def main():
+    os.umask(0o077)
     # Load or create state
     state = load_or_create_state()
 

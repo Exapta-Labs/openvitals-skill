@@ -5,12 +5,18 @@
 # passes, non-zero on first failure. Use this immediately after the user
 # completes pairing in the app to confirm syncs will land.
 #
+# It loses nothing: envelopes are fetched only by sync_poller.sh, the same
+# script the background job runs, which decrypts and saves what it fetches.
+#
 # Usage:
 #   bash check_pairing.sh
 
 set -uo pipefail
 
-BASE="$HOME/.openclaw/workspace/healthsync-server"
+SK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BASE="${HEALTHSYNC_WS:-$HOME/.openclaw/workspace/healthsync-server}"
+[ -f "$BASE/connect-qr.json" ] || BASE="$HOME/.openclaw/workspace/healthsync-server"
+export HEALTHSYNC_WS="$BASE"
 EXPECTED_RELAY="https://healthsync.hal9000bot.com"
 PASS=0
 FAIL=0
@@ -65,24 +71,31 @@ else
     bad "relay unreachable (HTTP $http)"
 fi
 
-# 5. Poll once and report what came back
+# 5. Is our token accepted? (does not touch the queue)
 echo
-echo "[5] Poll relay for queued syncs"
+echo "[5] Token accepted by the relay"
+if out=$(bash "$SK/check_token.sh"); then ok "$(printf '%s' "$out" | tail -1)"; else bad "$(printf '%s' "$out" | tail -1)"; fi
+
+# 6. Run one normal cycle (fetch, decrypt, save) and look at what is on disk.
+echo
+echo "[6] Fetch, decrypt and save"
 if [ -f "$BASE/relay-config.json" ]; then
-    poll_token=$(python3 -c "import json; print(json.load(open('$BASE/relay-config.json'))['poll_token'])" 2>/dev/null)
-    agent_id=$(python3 -c "import json; print(json.load(open('$BASE/relay-config.json'))['id'])" 2>/dev/null)
-    if [ -n "$poll_token" ] && [ -n "$agent_id" ]; then
-        resp=$(curl -s "$EXPECTED_RELAY/api/poll-v5" -H "Authorization: Bearer $poll_token" 2>/dev/null || echo "")
-        count=$(python3 -c "import json,sys; d=json.loads('$resp' or '{}'); print(len(d.get('syncs',[])))" 2>/dev/null || echo "?")
-        info "GET /api/poll-v5 → $count sync(s) returned"
-        if [ "$count" = "0" ]; then
-            info "  → empty queue. If the user just synced, give it 30s and re-run."
-            info "  → if it stays empty, the app is hitting legacy /api/sync (see SKILL.md § 6)."
-        elif [ "$count" != "?" ]; then
-            ok "agent received $count sync(s) — pairing is working end-to-end"
+    LOG="${HEALTHSYNC_POLLER_LOG:-$BASE/sync_poller.log}"
+    if bash "$SK/sync_poller.sh"; then
+        # Only files newer than the current keys prove that THIS pairing works.
+        DATA="${HEALTHSYNC_DATA_DIR:-$BASE/data}"
+        count=$(find "$DATA" "$DATA/processed" -maxdepth 1 -name "sync-*.json" -newer "$BASE/state.json" 2>/dev/null | wc -l | tr -d ' ')
+        waiting=$(find "$BASE/pending" -maxdepth 1 -name "retry-*" 2>/dev/null | wc -l | tr -d ' ')
+        if [ "$count" -gt 0 ]; then
+            ok "$count day file(s) received and decrypted with the current keys"
+        else
+            info "nothing received yet. If the user just synced, wait 30s and re-run."
+            info "  → if it stays empty, the app is not sending to this agent (see SKILL.md § 6)."
         fi
+        [ "$waiting" -eq 0 ] || bad "$waiting batch(es) could not be opened; kept in $BASE/pending (reason in $LOG)"
     else
-        bad "cannot poll — token or agent id missing"
+        bad "cannot decrypt or renew the token, so nothing was fetched:"
+        tail -4 "$LOG" 2>/dev/null | while IFS= read -r line; do info "$line"; done
     fi
 fi
 

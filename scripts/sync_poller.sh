@@ -20,6 +20,7 @@ WS="${HEALTHSYNC_WS:-$HOME/.openclaw/workspace/healthsync-server}"    # agent wo
 CFG="$WS/relay-config.json"
 LOG="${HEALTHSYNC_POLLER_LOG:-$WS/sync_poller.log}"
 PY="${HEALTHSYNC_PYTHON:-python3}"
+umask 077   # log, heartbeat and data are private to this user
 
 log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
 
@@ -28,12 +29,16 @@ RELAY=$("$PY" -c "import json;print(json.load(open('$CFG'))['relay_url'])" 2>/de
 POLL_TOKEN=$("$PY" -c "import json;print(json.load(open('$CFG'))['poll_token'])" 2>/dev/null)
 
 ## CRITICAL: /api/poll-v5 is DESTRUCTIVE. Each 200 response consumes up to 10
-## items and the relay deletes them server-side. So we must NEVER make a
-## throwaway poll just to "probe" the status: a discarded 200 body is
-## permanently lost health data. We make ONE poll per cycle, capture body AND
-## status, and always process the body we fetched.
-BODY="$(mktemp "${TMPDIR:-/tmp}/ov-poll.XXXXXX")"
-trap 'rm -f "$BODY"' EXIT
+## items and the relay deletes them server-side. So:
+##   1. never poll before knowing that we can decrypt and save (--check);
+##   2. never make a throwaway poll just to "probe" the status;
+##   3. the body goes straight to pending/ and leaves it only after what it
+##      had is saved. What cannot be opened stays there and is retried.
+if ! PENDING=$("$PY" "$SK/decrypt_sync_v5.py" --check 2>>"$LOG"); then
+  log "ERROR: cannot decrypt on this machine (reason above). NOT polling: envelopes wait on the relay for up to 24 h"
+  exit 1
+fi
+BODY="$(mktemp "$PENDING/fetch.XXXXXX")" || { log "ERROR: cannot write in $PENDING, not polling"; exit 1; }
 
 poll_call() {
   # writes the response body to $BODY, prints the HTTP status code
@@ -46,25 +51,29 @@ HTTP=$(poll_call)
 # so a 401/403/404 never costs data. Re-register (keeps identity) and retry once.
 if [ "$HTTP" = "401" ] || [ "$HTTP" = "403" ] || [ "$HTTP" = "404" ]; then
   log "stale poll token (HTTP $HTTP), silent re-register (keeps identity, Step 2.-1)"
-  if "$PY" "$SK/register_v5.py" >> "$LOG" 2>&1; then
+  # Do not reinstall the supervisor from here: on macOS that unloads this very
+  # job, which kills the cycle before it polls.
+  if HEALTHSYNC_SKIP_DAEMON=1 "$PY" "$SK/register_v5.py" >> "$LOG" 2>&1; then
     POLL_TOKEN=$("$PY" -c "import json;print(json.load(open('$CFG'))['poll_token'])" 2>/dev/null)
     HTTP=$(poll_call)
     log "re-register done, poll-v5 now HTTP $HTTP"
   else
-    log "ERROR: silent re-register failed, user may need a fresh CONNECT_HEX"
+    log "ERROR: silent re-register failed, will try again next cycle (keys untouched). If it persists: scripts/check_token.sh"
+    rm -f "$BODY"
     exit 1
   fi
 fi
 
 if [ "$HTTP" != "200" ]; then
   log "WARN: poll-v5 HTTP $HTTP (not 200), skipping this cycle"
+  rm -f "$BODY"
   exit 0
 fi
 
-# Process the body we already fetched. decrypt_sync_v5.py --poll reads the poll
-# JSON from stdin and skips undecryptable items gracefully, so one poison item
-# can't choke the rest of the batch.
-OUT=$("$PY" "$SK/decrypt_sync_v5.py" --poll < "$BODY" 2>&1)
+# Complete: give it its final name, then process it together with anything left
+# from earlier cycles. One poison item can't choke the rest of the batch.
+mv "$BODY" "$PENDING/poll-$(date -u +%Y-%m-%dT%H-%M-%SZ)-$$.json"
+OUT=$("$PY" "$SK/decrypt_sync_v5.py" --pending 2>&1)
 RC=$?
 if [ $RC -eq 0 ]; then
   case "$OUT" in
@@ -74,9 +83,11 @@ if [ $RC -eq 0 ]; then
       # Heartbeat: record the last cycle that actually drained items, so an
       # operator can confirm from the AGENT side that draining works (the relay
       # /api/admin/health-v5 endpoint shows the same thing from the OUTSIDE).
+      case "$OUT" in *"Total:"*)
       printf '{"at":"%s","result":%s}\n' "$(date -u +%FT%TZ)" \
         "$(printf '%s' "$OUT" | "$PY" -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))' 2>/dev/null || echo '""')" \
         > "$WS/last_drain.json" 2>/dev/null || true
+      ;; esac
       ;;
   esac
 else

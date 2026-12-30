@@ -49,7 +49,7 @@ try:
     )
     from cryptography.hazmat.primitives import serialization
 except ImportError:
-    print("ERROR: 'cryptography' package required. Install: pip3 install cryptography")
+    print("ERROR: 'cryptography' package required. Install: python3 -m pip install --user cryptography (add --break-system-packages if it answers 'externally-managed-environment')")
     sys.exit(1)
 
 # Base dir — overridable for disposable test identities.

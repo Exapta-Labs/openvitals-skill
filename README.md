@@ -9,7 +9,7 @@ Pair an AI agent with the [**Open Vitals**](https://openvitals.exaptalabs.com) i
 ## Requirements
 
 - macOS or Linux host running an AI agent (Claude Code, OpenClaw, etc.)
-- Python 3.10+ with `cryptography` package (`pip3 install cryptography`)
+- Python 3.10+ with `cryptography` package (`python3 -m pip install --user cryptography`; add `--break-system-packages` if your Python answers `externally-managed-environment`)
 - `curl`, `jq`, `bash`
 - Optional: `qrencode` (Homebrew: `brew install qrencode`) for PNG QR generation
 - Open Vitals app installed on your iPhone ([App Store](https://apps.apple.com/app/id6773071347), iOS 17 or later). The download is free; syncing needs the in-app subscription (US$2.99 a month or US$19.99 a year, with a 7-day free trial)
@@ -19,9 +19,8 @@ Pair an AI agent with the [**Open Vitals**](https://openvitals.exaptalabs.com) i
 ```bash
 git clone https://github.com/Exapta-Labs/openvitals-skill.git ~/projects/openvitals-skill
 
-# Tell your agent where the skill lives
+# Tell your agent where the skill lives (zsh; with bash use ~/.bashrc)
 echo 'export SKILL_DIR="$HOME/projects/openvitals-skill"' >> ~/.zshrc
-echo 'export HEALTHSYNC_RELAY_URL="https://healthsync.hal9000bot.com"' >> ~/.zshrc
 source ~/.zshrc
 
 # One-time agent workspace
@@ -58,13 +57,21 @@ It's a public relay: you don't need an account, just a pairing handshake from yo
 
 ## Troubleshooting
 
-The `SKILL.md` runbook (especially Step 2.−1 "Detect stale local state") covers the most common breakages — relay secret rotated, token rejected, stale `relay-config.json`. Always run that step before re-pairing manually.
+The `SKILL.md` runbook (especially Step 2.−1 "Detect stale local state") covers the most common breakages — relay secret rotated, token rejected, stale `relay-config.json`. Always run that step (`scripts/check_token.sh`) before re-pairing manually: it fetches nothing and deletes nothing.
 
 For issues: open a [GitHub Issue](https://github.com/Exapta-Labs/openvitals-skill/issues) with the agent's terminal output (mask any tokens visible). Don't paste raw `connect-qr.json` or private key files.
 
 ## Status
 
-Pre-1.0. The repository has the pairing flow, the poller and the decryption, which writes each day as a JSON file. The optional Obsidian step (`process_sync.sh`) reads flat field names from an older payload and has not been re-checked against the nested daily record described in `SKILL.md` section 9. API surface may evolve as the iOS app adds features.
+Pre-1.0. The repository has the pairing flow, the poller and the decryption, which writes each day as a JSON file. The optional Obsidian step (`process_sync.sh`) writes one note per day of data. API surface may evolve as the iOS app adds features.
+
+## Tests
+
+```bash
+python3 tests/test_no_data_loss.py
+```
+
+They run the real scripts against a fake relay on `127.0.0.1`, in a temporary home folder. They never contact a real relay or touch your scheduler.
 
 ## License
 

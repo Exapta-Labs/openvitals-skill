@@ -18,16 +18,26 @@ Flow:
 """
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-BASE_DIR = Path.home() / ".openclaw" / "workspace" / "healthsync-server"
+DEFAULT_DIR = Path.home() / ".openclaw" / "workspace" / "healthsync-server"
+BASE_DIR = Path(os.environ.get("HEALTHSYNC_WS") or DEFAULT_DIR)
+if not (BASE_DIR / "connect-qr.json").exists():
+    BASE_DIR = DEFAULT_DIR
 CONNECT_JSON = BASE_DIR / "connect-qr.json"
 CONFIG_FILE = BASE_DIR / "relay-config.json"
 
 
+# The relay knows this id with OTHER keys: retrying will not help, a new pairing
+# will. Every other failure (network, 5xx, rate limit) exits 1: try again later.
+EXIT_REFUSED = 3
+
+
 def main():
+    os.umask(0o077)  # relay-config.json holds the tokens
     # 1. Read connect payload
     if not CONNECT_JSON.exists():
         print("ERROR: connect-qr.json not found. Run connect_qr_v5.py first.")
@@ -79,6 +89,8 @@ def main():
 
     if not access_token or not poll_token:
         print(f"ERROR: unexpected response: {result}")
+        if result.get("error") == "id_already_registered":
+            sys.exit(EXIT_REFUSED)
         sys.exit(1)
 
     print(f"Access token: {access_token[:15]}...")
@@ -102,7 +114,12 @@ def main():
     with open(CONFIG_FILE, "w") as f:
         json.dump(config, f, indent=2)
 
+    os.chmod(CONFIG_FILE, 0o600)
+
     print(f"\n✅ Saved to {CONFIG_FILE}")
+
+    if os.environ.get("HEALTHSYNC_SKIP_DAEMON"):
+        return  # token renewal: the supervisor is already in place
 
     # Self-install the supervised poller so the USER never runs any commands.
     # Best-effort and idempotent: pairing must still succeed even if supervision

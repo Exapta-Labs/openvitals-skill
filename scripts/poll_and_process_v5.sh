@@ -15,7 +15,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BASE_DIR="$HOME/.openclaw/workspace/healthsync-server"
+PY="${HEALTHSYNC_PYTHON:-python3}"
+BASE_DIR="${HEALTHSYNC_WS:-$HOME/.openclaw/workspace/healthsync-server}"
+[ -f "$BASE_DIR/relay-config.json" ] || BASE_DIR="$HOME/.openclaw/workspace/healthsync-server"
 CFG="$BASE_DIR/relay-config.json"
 
 if [ ! -f "$CFG" ]; then
@@ -25,9 +27,9 @@ if [ ! -f "$CFG" ]; then
 fi
 
 load_cfg() {
-  RELAY_URL=$(python3 -c "import json; print(json.load(open('$CFG')).get('relay_url','').rstrip('/'))")
-  ID=$(python3 -c "import json; print(json.load(open('$CFG')).get('id',''))")
-  POLL_TOKEN=$(python3 -c "import json; print(json.load(open('$CFG')).get('poll_token',''))")
+  RELAY_URL=$("$PY" -c "import json; print(json.load(open('$CFG')).get('relay_url','').rstrip('/'))")
+  ID=$("$PY" -c "import json; print(json.load(open('$CFG')).get('id',''))")
+  POLL_TOKEN=$("$PY" -c "import json; print(json.load(open('$CFG')).get('poll_token',''))")
   if [ -z "$RELAY_URL" ] || [ -z "$ID" ] || [ -z "$POLL_TOKEN" ]; then
     echo "ERROR: relay_url/id/poll_token missing in $CFG" >&2
     exit 1
@@ -53,7 +55,7 @@ attempt_silent_reregister() {
     echo "       Run connect_qr_v5.py + register_v5.py manually." >&2
     return 1
   fi
-  if python3 "$SCRIPT_DIR/register_v5.py" >&2; then
+  if "$PY" "$SCRIPT_DIR/register_v5.py" >&2; then
     load_cfg  # reload new tokens
     echo "[$(date -u +%FT%TZ)] silent re-register OK, new poll_token loaded" >&2
     return 0
@@ -64,20 +66,22 @@ attempt_silent_reregister() {
 
 main() {
   load_cfg
-  local body
-  body=$(mktemp)
-  # Expand $body NOW (double quotes) so `set -u` doesn't blow up when the trap
-  # fires after a path where $body is unset. The single-quote form deferred
-  # expansion and tripped "unbound variable" on early exits.
-  trap "rm -f \"$body\"" EXIT
 
-  local http
-  http=$(poll_once "$body")
+  # A poll deletes what it returns from the relay. So: first make sure we can
+  # decrypt and save, and download straight into pending/, where the body stays
+  # until everything in it is saved (see decrypt_sync_v5.py).
+  local pending body http
+  if ! pending=$("$PY" "$SCRIPT_DIR/decrypt_sync_v5.py" --check); then
+    echo "ERROR: cannot decrypt on this machine. NOT polling: envelopes wait on the relay for up to 24 h." >&2
+    exit 1
+  fi
+  body=$(umask 077; mktemp "$pending/fetch.XXXXXX")
+  http=$(poll_once "$body") || true
 
   if [ "$http" = "401" ] || [ "$http" = "404" ]; then
     # Stored token is dead. Try to recover automatically.
     if attempt_silent_reregister; then
-      http=$(poll_once "$body")
+      http=$(poll_once "$body") || true
     fi
   fi
 
@@ -85,22 +89,26 @@ main() {
     200) : ;;  # ok
     429)
       echo "WARN: rate limited (HTTP 429), skipping this tick" >&2
+      rm -f "$body"
       exit 0
       ;;
     401|403|404)
       echo "ERROR: poll-v5 still failing after re-register attempt (HTTP $http)" >&2
       cat "$body" >&2
+      rm -f "$body"
       exit 1
       ;;
     *)
       echo "ERROR: poll-v5 returned HTTP $http" >&2
       cat "$body" >&2
+      rm -f "$body"
       exit 1
       ;;
   esac
 
   # Decrypt + save (decrypt_sync_v5.py prints 'No syncs to process.' when empty)
-  python3 "$SCRIPT_DIR/decrypt_sync_v5.py" --poll <"$body"
+  mv "$body" "$pending/poll-$(date -u +%Y-%m-%dT%H-%M-%SZ)-$$.json"
+  "$PY" "$SCRIPT_DIR/decrypt_sync_v5.py" --pending
 
   # Optional: process to Obsidian if vault path provided
   if [ -n "${HEALTHSYNC_VAULT_PATH:-}" ]; then

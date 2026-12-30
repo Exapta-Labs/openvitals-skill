@@ -29,12 +29,6 @@ All script paths below resolve to:
 SKILL_DIR="$HOME/projects/openvitals-skill"
 ```
 
-> **History note (Hal/Robson's host):** through April–May 2026 the skill lived in iCloud at
-> `~/Library/Mobile Documents/com~apple~CloudDocs/Business Project/HealthSync/openvitals-skill/`.
-> That copy is now deprecated — kept around for safety but should not be edited.
-> The LaunchAgent `com.healthsync.server` (the local relay receiver on port 18801)
-> was updated 2026-05-25 to point at `~/projects/openvitals-skill/scripts/server.cjs`.
-
 If the agent runs on a different machine, clone the public repo and adjust `SKILL_DIR` accordingly. The skill is fully relocatable.
 
 ## 1. One-time setup (per agent host)
@@ -46,17 +40,21 @@ Run once when bootstrapping the agent on a new machine.
 git clone https://github.com/Exapta-Labs/openvitals-skill.git ~/projects/openvitals-skill
 # (or: cd ~/projects/openvitals-skill && git pull)
 
-# Python dependency for E2E crypto
-pip3 install cryptography
+# Python dependency for E2E crypto. Use the python3 that the background job will find.
+python3 -m pip install --user cryptography
+# If it answers "externally-managed-environment" (Homebrew, Debian, Ubuntu):
+#   python3 -m pip install --user --break-system-packages cryptography
+# or, on Debian/Ubuntu: sudo apt-get install -y python3-cryptography
 
 # Optional: QR code generation (only if you want PNG QRs vs hex pairing)
 brew install qrencode             # macOS
 # sudo apt-get install -y qrencode  # Debian/Ubuntu
 
-# Convenient env (add to ~/.zshrc or shell rc)
+# Convenient env (add to your shell's rc file: ~/.zshrc, ~/.bashrc...)
 export SKILL_DIR="$HOME/projects/openvitals-skill"
 export HEALTHSYNC_RELAY_URL="https://healthsync.hal9000bot.com"
-export HEALTHSYNC_VAULT_PATH="$HOME/Obsidian/Tardis"   # or your vault root
+# Optional, only if the user wants daily notes in an Obsidian vault:
+# export HEALTHSYNC_VAULT_PATH="$HOME/path/to/vault"
 ```
 
 Create the agent workspace (used by every script for state, keys, polled data):
@@ -67,57 +65,36 @@ mkdir -p "$HOME/.openclaw/workspace/healthsync-server/data"
 chmod 700 "$HOME/.openclaw/workspace/healthsync-server/secrets"
 ```
 
+New files are created private (0600, folders 0700). An installation made before this rule can be closed once, if no other user of the machine needs to read the data:
+
+```bash
+chmod -R go-rwx "$HOME/.openclaw/workspace/healthsync-server"
+```
+
 ## 2. Pair with the user — full runbook
 
 Follow these steps **in order**. Do not skip the pre-flight check or the self-check at the end — they exist because skipping them is exactly how pairings silently fall back to the broken legacy `/api/sync` endpoint.
 
-If you have ALREADY paired before and the relay credentials were rotated (RELAY_SECRET changed, KV wiped, route reassigned, etc.), your old `access_token` and `poll_token` are dead and `relay-config.json` is stale. **Run Step 2.−1 first** to detect that condition and start clean.
+If you have ALREADY paired before and the relay credentials were rotated (RELAY_SECRET changed, KV wiped, route reassigned, etc.), your old `access_token` and `poll_token` are dead and `relay-config.json` is stale. **Run Step 2.−1 first**: it detects that condition and renews the tokens.
 
 ### Step 2.−1 — Detect stale local state (run first on every pairing attempt)
 
-This step is the single most important safeguard for autonomous operation. The agent should run it on every invocation that touches the relay — pairing setup, daily poll, troubleshooting — so the user never has to manually say "re-pair from scratch".
+This step is the single most important safeguard for autonomous operation. Run it before pairing and when troubleshooting. It is safe at any time: it does not fetch envelopes and does not change keys. (The pollers already renew dead tokens by themselves.)
 
 ```bash
-RELAY="${HEALTHSYNC_RELAY_URL:-https://healthsync.hal9000bot.com}"
-WS="$HOME/.openclaw/workspace/healthsync-server"
-
-if [ -f "$WS/relay-config.json" ] && [ -f "$WS/connect-qr.json" ]; then
-  POLL_TOKEN=$(python3 -c "import json; print(json.load(open('$WS/relay-config.json'))['poll_token'])" 2>/dev/null)
-  HTTP=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 10 \
-    -H "Authorization: Bearer $POLL_TOKEN" "$RELAY/api/poll-v5")
-  echo "poll-v5 probe with stored token → HTTP $HTTP"
-  case "$HTTP" in
-    200)
-      echo "Existing pairing valid. Done."
-      exit 0
-      ;;
-    401|404)
-      # Token dead, but our LOCAL keys (signing/encryption) are probably fine.
-      # Prefer to re-register with the SAME id+keys before nuking them — that way
-      # the user's CONNECT_HEX is still valid and they don't have to re-pair the app.
-      echo "Token rejected → relay rotated. Attempting silent re-register with existing keys…"
-      RESP=$(python3 "$SKILL_DIR/scripts/register_v5.py" 2>&1)
-      echo "$RESP" | tail -5
-      # Re-probe
-      POLL_TOKEN=$(python3 -c "import json; print(json.load(open('$WS/relay-config.json'))['poll_token'])" 2>/dev/null)
-      HTTP2=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 10 \
-        -H "Authorization: Bearer $POLL_TOKEN" "$RELAY/api/poll-v5")
-      if [ "$HTTP2" = "200" ]; then
-        echo "Silent re-register succeeded. Existing CONNECT_HEX still valid for the app."
-        exit 0
-      fi
-      echo "Silent re-register failed (HTTP $HTTP2). Falling back to full re-pair."
-      rm -f "$WS/state.json" "$WS/connect-qr.json" "$WS/connect-qr.png" "$WS/relay-config.json"
-      rm -f "$WS/secrets/signing_private_key_v5.pem" "$WS/secrets/encryption_private_key_v5.pem"
-      ;;
-    *) echo "Unexpected HTTP $HTTP — investigate before continuing." ; exit 1 ;;
-  esac
-fi
+bash "$SKILL_DIR/scripts/check_token.sh"
 ```
 
-**Key insight:** when the relay rotates `RELAY_SECRET`, your local **identity** (signing/encryption keys + agent id + fingerprint) is still valid — only the transport tokens (`access_token`, `poll_token`) are dead. Re-running `register_v5.py` with the same local keys produces fresh tokens AND keeps the same agent id, so the user's `CONNECT_HEX` and the paired iOS app **don't need to be touched**. Only fall back to full wipe + new hex if the silent re-register itself fails.
+| Exit code | Meaning | What to do |
+|---|---|---|
+| 0 | Pairing valid, or tokens renewed with the same identity | Nothing. Stop here, do not pair again |
+| 1 | Could not tell (no network, relay error, rate limit) | Try again later. Do **not** pair again |
+| 2 | Not paired on this machine | Continue with Step 2.0 |
+| 3 | The relay has this id with other keys | Tell the user, then continue with Step 2.0 |
 
-> **Tip for `register_v5.py`:** the script should read the existing `state.json` and just re-POST to `/api/register-v5` with the same body. If yours regenerates keys on every run, fix it — keys must only be created when `state.json` is missing.
+> **Never use `/api/poll-v5` as a probe.** It deletes from the relay what it returns, so a discarded answer is lost health data.
+
+**Key insight:** when the relay rotates `RELAY_SECRET`, your local **identity** (signing/encryption keys + agent id + fingerprint) is still valid — only the transport tokens (`access_token`, `poll_token`) are dead. Re-running `register_v5.py` with the same local keys produces fresh tokens AND keeps the same agent id, so the user's `CONNECT_HEX` and the paired iOS app **don't need to be touched**. A network error, a 5xx or a rate limit is **not** a reason to pair again: wait and retry. Never delete `secrets/`, `state.json` or `connect-qr.json`: whatever the phone already sealed can only be opened with those keys.
 
 ### Step 2.0 — Pre-flight (mandatory)
 
@@ -154,7 +131,7 @@ If `grep` printed any line referencing `relay.exaptalabs.com`, delete that line 
 python3 "$SKILL_DIR/scripts/connect_qr_v5.py" --force
 ```
 
-`--force` is mandatory for every fresh pairing. Without it, the script reuses keys from `state.json` that may be tied to a previous (dead) relay.
+`--force` creates a new identity. Use it for a first pairing or when Step 2.−1 ended with exit code 3, not to fix a network problem: the phone has to be paired again afterwards. The previous keys are copied to `identity-backup-<date>/` in the workspace, never erased.
 
 The script will print a warning banner if `HEALTHSYNC_RELAY_URL` overrides the default — if you see that banner, abort and revisit Step 2.0.
 
@@ -228,9 +205,12 @@ It will print the decoded payload, flag relay mismatch with ❌, and exit non-ze
 
 Instructions to relay to the user, verbatim:
 
-> Open the **Open Vitals** app → **Connect** → **Paste hex** → paste the value, confirm.
-> The app shows "Connected" / "Conectado" when registration with the relay succeeds.
-> Then force one manual sync (pull-to-refresh on the main screen, or the "Sync now" button in Settings).
+> First time in the **Open Vitals** app: **My own AI agent** → **Hex Key** → paste the value.
+> Already using the app: **Settings** → **Connect an assistant or agent** → **Connect Manually** → paste the value.
+> The app asks if you want to send your health data to whoever created the code: **Allow & Connect**.
+> Then tap **Sync Now** once.
+
+(With the QR image instead of the hex: **Scan QR Code** in the same places.)
 
 Behind the scenes the app:
 1. Parses the hex → extracts `id`, public keys, relay URL
@@ -254,11 +234,12 @@ This verifies, in order:
 2. `connect-qr.json` points at the expected relay
 3. `relay-config.json` has both tokens
 4. Relay is reachable over HTTPS
-5. **A `GET /api/poll-v5` returns at least one sync** — this is the only test that proves the app reached `/api/sync-v5` and not the legacy endpoint
+5. The relay accepts our token (asked without touching the queue)
+6. **At least one day arrived and was decrypted with the current keys** — this is the only test that proves the app reached `/api/sync-v5` and not the legacy endpoint. It runs one normal `sync_poller.sh` cycle, so whatever it fetches is saved in `data/`
 
-If check #5 returns 0 syncs after waiting 30 seconds and re-running, the pairing fell back to legacy. Jump to § 6 Troubleshooting — do **not** ignore this and assume "it'll work next time", it won't.
+If check #6 still says nothing was received after waiting 30 seconds and re-running, the pairing may have fallen back to legacy. Jump to § 6 Troubleshooting — do **not** ignore this and assume "it'll work next time", it won't.
 
-If all 5 checks pass, hand off to § 3 for daily operation.
+If all 6 checks pass, hand off to § 3 for daily operation.
 
 ## 3. Daily operation — polling and processing
 
@@ -268,14 +249,15 @@ bash "$SKILL_DIR/scripts/poll_and_process_v5.sh"
 
 What it does (idempotent, safe to schedule):
 
-1. `GET /api/poll-v5` with the agent's `poll_token` from `relay-config.json`
-2. Decrypts each envelope via `decrypt_sync_v5.py` (X25519 ECDH + HKDF-SHA256 + ChaCha20-Poly1305)
-3. Writes plaintext JSON to `~/.openclaw/workspace/healthsync-server/data/<sync_id>.json`
-4. If `HEALTHSYNC_VAULT_PATH` is set, runs `process_sync.sh` to append to the daily Obsidian note
+1. Confirms that it can decrypt and save (library, key, writable folders). If not, it stops **without** polling
+2. `GET /api/poll-v5` with the agent's `poll_token` from `relay-config.json`, straight into `pending/`
+3. Decrypts each envelope via `decrypt_sync_v5.py` (X25519 ECDH + HKDF-SHA256 + ChaCha20-Poly1305)
+4. Writes plaintext JSON to `~/.openclaw/workspace/healthsync-server/data/sync-<UTC time>.json`. What could not be opened stays, still encrypted, in `pending/retry-*.json` and is tried again on every cycle
+5. If `HEALTHSYNC_VAULT_PATH` is set, runs `process_sync.sh` to write one Obsidian note per day of data. Processed files move to `data/processed/`
 
-**Important: `poll-v5` is consumable.** Each call removes the syncs it returns from the relay queue (TTL on the relay side is 24h for the queue and 24h for individual sync records). Do not run this manually if you also have a cron polling — you'll lose syncs to the cron.
+**Important: `poll-v5` is consumable.** Each call removes the syncs it returns from the relay queue (TTL on the relay side is 24h for the queue and 24h for individual sync records). A manual run next to the background job loses nothing, because both save into the same folder. Two **machines** with the same keys would each get part of the data.
 
-Recommended schedule: every 15 minutes via cron or LaunchAgent.
+You normally do not need to schedule this: pairing installs the background job described below.
 
 To inspect the latest decrypted sync without running the full pipeline:
 
@@ -297,9 +279,8 @@ polled and decrypted on a schedule with no further action.
 
 `scripts/sync_poller.sh` is the daemon that runs each cycle: every ~5min it makes
 ONE `/api/poll-v5` call (capturing body and status together), **self-heals a
-stale transport token** (silent re-register keeping the same identity, per Step
-2.−1) if it gets 401/403/404, then decrypts the batch, skipping any
-undecryptable item gracefully, and writes a `last_drain.json` heartbeat when it
+stale transport token** (silent re-register keeping the same identity) if it gets 401/403/404, then
+decrypts the batch, keeping any item it cannot open in `pending/`, and writes a `last_drain.json` heartbeat when it
 actually consumes items.
 
 The manual `launchctl`/`systemctl` recipes below are only for reference or if
@@ -309,8 +290,9 @@ you want to customize the supervisor; normal users need none of them.
 > consumes up to 10 items and the relay deletes them). An older version made a
 > throwaway `-o /dev/null` probe to check the status before the real poll, which
 > silently destroyed up to 10 real syncs every cycle. The poller now makes a
-> single poll and always processes the body it fetched. If you write your own
-> consumer, do the same: never discard a 200 `poll-v5` body.
+> single poll, only after confirming that it can decrypt, and always keeps the
+> body it fetched. If you write your own consumer, do the same: never discard a
+> 200 `poll-v5` body. To test a token use `scripts/check_token.sh`.
 
 Install (launchd, macOS):
 
@@ -325,23 +307,22 @@ launchctl list | grep sync-poller
 tail -f "$HOME/.openclaw/workspace/healthsync-server/sync_poller.log"
 ```
 
-Install (systemd, Linux / VPS — survives crashes and reboots):
+Install (Linux / VPS — systemd user timer, or cron when there is no user session):
 
 ```bash
-mkdir -p ~/.config/systemd/user
-# edit the __SKILL_DIR__ and __WORKSPACE_DIR__ placeholders in the .service first
-cp systemd/openvitals-sync-poller.service ~/.config/systemd/user/
-cp systemd/openvitals-sync-poller.timer   ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now openvitals-sync-poller.timer
-loginctl enable-linger "$USER"   # keep it running after logout
+bash "$SKILL_DIR/scripts/ensure_daemon.sh"
+loginctl enable-linger "$USER"   # keep it running after logout (may need an administrator)
 ```
 
-Config knobs (env): `HEALTHSYNC_WS` (workspace dir, defaults to the OpenClaw
-path), `HEALTHSYNC_POLLER_LOG`, `HEALTHSYNC_PYTHON`. The script self-references its
+This is what pairing already runs. The job is called `com.openvitals.sync-poller`.
+Earlier versions of this page installed the same job by hand as
+`openvitals-sync-poller` (the templates in `systemd/`). That one keeps working;
+the next `ensure_daemon.sh` replaces it if it runs the same script on the same
+workspace. Do not install both.
+
+Config knobs (env): `HEALTHSYNC_WS` (workspace dir, see § 8), `HEALTHSYNC_POLLER_LOG`, `HEALTHSYNC_PYTHON`. The script self-references its
 own `scripts/` dir, so the clone can live anywhere. A healthy idle cycle logs
-nothing (only real polls/errors are recorded). **Don't also run a manual `poll-v5`
-cron** — `poll-v5` is consumable and the two would race for syncs.
+nothing (only real polls/errors are recorded).
 
 ### Diagnose a consumer from the outside (no machine access)
 
@@ -415,9 +396,9 @@ Base URL: `https://healthsync.hal9000bot.com`
 | POST | `/api/register-v5` | none (rate limited) | Agent (Step 2.2) and app (during pairing). Returns `access_token` + `poll_token`. |
 | POST | `/api/sync-v5` | `Bearer <access_token>` | App only. Body is the encrypted envelope. Queues under `recipient_id` (= payload.id). |
 | GET | `/api/poll-v5` | `Bearer <poll_token>` | Agent only. Consumes queue. |
+| POST | `/api/v5-apns` | `Bearer <access_token>` | App, to refresh its push token. With an empty body it answers 400 to a live token and 401 to a dead one, and never touches the queue: `check_token.sh` uses it. |
 | POST | `/api/rotate-v5` | `Bearer <access_token>` | Agent (or app). Rotate keys WITH continuity. Body = rotation cert signed by the CURRENT signing key. Returns `new_fingerprint`. |
 | GET | `/api/rotation-v5/<id>[?since=<fp>]` | none (self-verifiable) | Peer catch-up. Returns `{chain:[...]}` of rotation certs. |
-| GET | `/api/admin/poll-token-v5/<id>` | `X-API-Key` | Recover lost `poll_token` |
 
 ### Key rotation with continuity (`rotate_v5.py`)
 
@@ -502,7 +483,9 @@ The crypto contract drifted between agent and app. Check:
 1. HKDF salt is exactly UTF-8 of `HealthSync-E2E-v5` — do **not** rename to "OpenVitals-E2E-v5", the app has it hardcoded.
 2. HKDF info is the **agent id** from the connect payload, not the app's id.
 3. `ciphertext` field is `sealedBox.ciphertext || tag` concatenated — not separated.
-4. Agent's `secrets/encryption_private_key_v5.pem` matches the `enc.publicKeyBase64` the app used. If you ran `connect_qr_v5.py --force` after the user paired, the keys rotated — redo Step 2.
+4. Agent's `secrets/encryption_private_key_v5.pem` matches the `enc.publicKeyBase64` the app used. If you ran `connect_qr_v5.py --force` after the user paired, the phone still seals with the previous keys: put back the files from the latest `identity-backup-<date>/`, or redo Step 2.
+
+What could not be opened is not lost: it stays in `pending/` and is tried again on every cycle. Once you are sure a `retry-*.json` can never be opened (its keys are gone), you may delete that file.
 
 ### "Connect-qr.json missing" / "state.json not found"
 
@@ -510,14 +493,15 @@ Run `connect_qr_v5.py` (without `--force` first; only force if you actually need
 
 ### "Lost poll_token"
 
+The relay does not hand out old tokens. Ask for new ones with the same identity; the phone does not need to do anything:
+
 ```bash
-PAIR_API_KEY=$(jq -r .pair_api_key "$HOME/.openclaw/workspace/healthsync-server/relay-config.json")
-AGENT_ID=$(jq -r .id "$HOME/.openclaw/workspace/healthsync-server/relay-config.json")
-curl -s "https://healthsync.hal9000bot.com/api/admin/poll-token-v5/$AGENT_ID" \
-  -H "X-API-Key: $PAIR_API_KEY"
+python3 "$SKILL_DIR/scripts/register_v5.py"
 ```
 
-Tokens are recoverable for 30 days after registration.
+### "cannot decrypt on this machine" in `sync_poller.log`
+
+The poller found out before fetching that it could not open the envelopes, so it left them on the relay, which keeps them for up to 24 hours. The line above says why: most often the `cryptography` package is missing in the `python3` the job uses (common after Homebrew updates Python). Install it (§ 1), or set `HEALTHSYNC_PYTHON`. For days already expired, the user can send them again with **Sync History** in the app.
 
 ### Rate limited (HTTP 429)
 
@@ -534,12 +518,14 @@ Every `/api/register-v5` call mints fresh tokens. If both the agent and the app 
 | `$SKILL_DIR/` | git clone (public repo) | Skill source — read only from here; update via `git pull` |
 | `~/.openclaw/workspace/healthsync-server/` | local | Per-host state, never committed/shared |
 | `…/state.json` | local | Agent ID + public keys + fingerprint |
-| `…/connect-qr.json` | local | Connect payload (public — safe to share content) |
-| `…/connect-qr.png` | local | QR code rendering of above |
-| `…/relay-config.json` | local | `relay_url`, `id`, `fingerprint`, `access_token`, `poll_token`, optionally `pair_api_key` |
+| `…/connect-qr.json` | local | Connect payload. Holds no private key, but **do not publish it**: whoever has it can register again with the relay and invalidate your tokens. Show it only to the phone being paired |
+| `…/connect-qr.png` | local | QR code rendering of above (same care) |
+| `…/relay-config.json` | local | `relay_url`, `id`, `fingerprint`, `access_token`, `poll_token` |
 | `…/secrets/signing_private_key_v5.pem` | local | Ed25519 private — **never** copy, share, or commit |
 | `…/secrets/encryption_private_key_v5.pem` | local | X25519 private — **never** copy, share, or commit |
-| `…/data/*.json` | local | Decrypted plaintext syncs (latest at top by mtime) |
+| `…/data/sync-*.json` | local | Decrypted plaintext syncs, one file per day received |
+| `…/pending/` | local | Fetched bodies not saved yet, still encrypted. Emptied by the pollers |
+| `…/identity-backup-*/` | local | Previous keys, copied by `connect_qr_v5.py --force`. As secret as `secrets/` |
 
 ## 8. Environment variables
 
@@ -547,10 +533,12 @@ Every `/api/register-v5` call mints fresh tokens. If both the agent and the app 
 |----------|---------|---------|
 | `SKILL_DIR` | — | Path to this skill folder (set in shell rc) |
 | `HEALTHSYNC_RELAY_URL` | `https://healthsync.hal9000bot.com` | Relay base URL; passed through to `connect_qr_v5.py` and `generate_pairing.sh` |
-| `HEALTHSYNC_VAULT_PATH` | — | Obsidian vault root for `process_sync.sh` to write daily notes |
+| `HEALTHSYNC_WS` | `~/.openclaw/workspace/healthsync-server` | Workspace used by the pollers, the checks and `register_v5.py`, if the keys are there (otherwise the default folder is used). The scripts that create keys always write to the default folder: to use another one, pair first, then move the folder and run `ensure_daemon.sh` with this variable set |
+| `HEALTHSYNC_PYTHON` | `python3` | Python used by the shell scripts, if `cryptography` lives in another one |
+| `HEALTHSYNC_VAULT_PATH` | — | Obsidian vault root for `process_sync.sh` to write daily notes. Required by that script |
 | `HEALTHSYNC_PORT` | `18801` | LAN-only local server (optional, not part of relay flow) |
 | `HEALTHSYNC_TOKEN` | (empty) | Bearer token for LAN local server |
-| `HEALTHSYNC_DATA_DIR` | `~/.openclaw/workspace/healthsync-server/data` | Where decrypted syncs land |
+| `HEALTHSYNC_DATA_DIR` | `<workspace>/data` | Where decrypted syncs land. The background job does not read your shell's rc file: it uses the default unless you add the variable to its definition |
 
 ## 9. Health data schema (after decrypt)
 

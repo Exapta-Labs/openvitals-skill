@@ -9,8 +9,16 @@ Usage:
     # From stdin:
     cat envelope.json | python3 decrypt_sync_v5.py
 
-    # From relay poll (pipe):
-    curl -s .../api/poll -H "Authorization: Bearer <token>" | python3 decrypt_sync_v5.py --poll
+    # From relay poll (pipe). The body is written to pending/ before anything else:
+    curl -s .../api/poll-v5 -H "Authorization: Bearer <poll_token>" | python3 decrypt_sync_v5.py --poll
+
+    # Used by the pollers:
+    python3 decrypt_sync_v5.py --check      # can we decrypt and save? prints the pending/ folder
+    python3 decrypt_sync_v5.py --pending    # process every body waiting in pending/
+
+A poll deletes what it returns from the relay, so the body on disk is the only
+copy. Whatever cannot be decrypted or saved stays in pending/ (still encrypted)
+and is tried again on the next cycle.
 
 Envelope format (from app):
 {
@@ -36,10 +44,12 @@ HKDF contract (matches iOS CryptoBox.swift):
 """
 
 import base64
-import hashlib
+import fcntl
 import json
 import os
 import sys
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -49,15 +59,22 @@ try:
     from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
     from cryptography.hazmat.primitives import hashes, serialization
 except ImportError:
-    print("ERROR: 'cryptography' package required. Install: pip3 install cryptography", file=sys.stderr)
-    sys.exit(1)
+    X25519PrivateKey = None  # reported by require_crypto(), after a piped body is safe on disk
 
-# Paths
-BASE_DIR = Path.home() / ".openclaw" / "workspace" / "healthsync-server"
-SECRETS_DIR = BASE_DIR / "secrets"
+# Paths. HEALTHSYNC_WS counts only if the keys are really there: installations
+# that set it while the keys stayed in the default folder must go on working.
+DEFAULT_DIR = Path.home() / ".openclaw" / "workspace" / "healthsync-server"
+KEY_NAME = Path("secrets") / "encryption_private_key_v5.pem"
+BASE_DIR = Path(os.environ.get("HEALTHSYNC_WS") or DEFAULT_DIR)
+if not (BASE_DIR / KEY_NAME).exists() and (DEFAULT_DIR / KEY_NAME).exists():
+    BASE_DIR = DEFAULT_DIR
 STATE_FILE = BASE_DIR / "state.json"
-DATA_DIR = BASE_DIR / "data"
-PRIVATE_KEY_FILE = SECRETS_DIR / "encryption_private_key_v5.pem"
+DATA_DIR = Path(os.environ.get("HEALTHSYNC_DATA_DIR") or BASE_DIR / "data")
+PENDING_DIR = BASE_DIR / "pending"
+PRIVATE_KEY_FILE = BASE_DIR / KEY_NAME
+
+# A fetch.* file older than this belongs to a cycle that died, not to a download in progress.
+STALE_FETCH_SEC = 120
 
 # HKDF constants — MUST match iOS app (CryptoBox.swift) exactly
 # salt = UTF8("HealthSync-E2E-v5")  (fixed literal)
@@ -67,8 +84,17 @@ HKDF_SALT = b"HealthSync-E2E-v5"
 HKDF_LENGTH = 32
 
 
-def load_private_key() -> X25519PrivateKey:
+def require_crypto():
+    if X25519PrivateKey is None:
+        print("ERROR: 'cryptography' package required by " + sys.executable, file=sys.stderr)
+        print("Install: python3 -m pip install --user cryptography", file=sys.stderr)
+        print("(add --break-system-packages if it answers 'externally-managed-environment')", file=sys.stderr)
+        sys.exit(1)
+
+
+def load_private_key() -> "X25519PrivateKey":
     """Load our X25519 private key."""
+    require_crypto()
     if not PRIVATE_KEY_FILE.exists():
         print(f"ERROR: Private key not found: {PRIVATE_KEY_FILE}", file=sys.stderr)
         print("Run onboard_v5.py first.", file=sys.stderr)
@@ -109,7 +135,7 @@ def derive_key(shared_secret: bytes, agent_id: str) -> bytes:
     return hkdf.derive(shared_secret)
 
 
-def decrypt_envelope(envelope: dict, private_key: X25519PrivateKey, state: dict) -> bytes:
+def decrypt_envelope(envelope: dict, private_key: "X25519PrivateKey", state: dict) -> bytes:
     """Decrypt a single E2E v5 envelope. Returns plaintext bytes."""
 
     # Validate version
@@ -152,51 +178,132 @@ def decrypt_envelope(envelope: dict, private_key: X25519PrivateKey, state: dict)
     return plaintext
 
 
+def write_file(path: Path, text: str):
+    """Write in full or not at all: a crash or a full disk never leaves half a file."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")  # created as 0600
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def new_path(folder: Path, prefix: str) -> Path:
+    """A timestamped name that is not taken yet."""
+    folder.mkdir(parents=True, exist_ok=True)
+    while True:
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
+        path = folder / f"{prefix}-{ts}.json"
+        if not path.exists():
+            return path
+
+
 def save_sync(plaintext: bytes):
     """Save decrypted sync to data directory."""
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S-%fZ")
-    filepath = DATA_DIR / f"sync-{ts}.json"
-
-    # Validate it's valid JSON
-    data = json.loads(plaintext)
-    filepath.write_text(json.dumps(data, indent=2))
+    data = json.loads(plaintext)  # validate it's valid JSON
+    filepath = new_path(DATA_DIR, "sync")
+    write_file(filepath, json.dumps(data, indent=2))
     return filepath, data
 
 
-def process_poll_response(poll_json: dict, private_key: X25519PrivateKey, state: dict):
-    """Process multiple syncs from relay poll response."""
-    syncs = poll_json.get("syncs", [])
-    if not syncs:
-        print("No syncs to process.")
-        return
-
-    count = 0
+def process_syncs(syncs: list, private_key: "X25519PrivateKey", state: dict, label: str = "Sync"):
+    """Decrypt and save. Returns (how many were saved, the syncs that were not)."""
+    count, failed = 0, []
     for i, sync in enumerate(syncs):
-        sync_data = sync.get("data", sync)
-        try:
-            envelopes = _extract_envelopes(sync_data)
-            for j, env in enumerate(envelopes):
-                try:
-                    if "epk" in env:
-                        plaintext = decrypt_envelope(env, private_key, state)
-                        filepath, data = save_sync(plaintext)
-                        day = data.get("day", "?")
-                        count += 1
-                        print(f"Sync {i+1}.{j+1}: decrypted → {filepath} (day: {day})")
-                    else:
-                        filepath = DATA_DIR / f"sync-{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H-%M-%S-%fZ')}.json"
-                        DATA_DIR.mkdir(parents=True, exist_ok=True)
-                        filepath.write_text(json.dumps(env, indent=2))
-                        count += 1
-                        print(f"Sync {i+1}.{j+1}: plaintext → {filepath}")
-                except Exception as e:
-                    print(f"Sync {i+1}.{j+1}: FAILED — {e}", file=sys.stderr)
-        except Exception as e:
-            print(f"Sync {i+1}: FAILED — {e}", file=sys.stderr)
+        sync_data = sync.get("data", sync) if isinstance(sync, dict) else sync
+        bad = []
+        for j, env in enumerate(_extract_envelopes(sync_data)):
+            try:
+                if not isinstance(env, dict):
+                    raise ValueError("not an envelope")
+                encrypted = "epk" in env
+                plaintext = decrypt_envelope(env, private_key, state) if encrypted else json.dumps(env).encode()
+                filepath, data = save_sync(plaintext)
+                count += 1
+                day = data.get("day", "?") if isinstance(data, dict) else "?"
+                print(f"{label} {i+1}.{j+1}: {'decrypted' if encrypted else 'plaintext'} → {filepath} (day: {day})")
+            except Exception as e:
+                bad.append(env)
+                print(f"{label} {i+1}.{j+1}: FAILED — {type(e).__name__}: {e}", file=sys.stderr)
+        if bad:
+            failed.append({**sync, "data": {"envelopes": bad}} if isinstance(sync, dict) else sync)
+    return count, failed
 
-    if count:
-        print(f"Total: {count} envelope(s) saved.")
+
+def process_pending(private_key: "X25519PrivateKey", state: dict):
+    """
+    Process every body in pending/. File names say what they are:
+      fetch.*   being downloaded (or left by a cycle that died)
+      poll-*    a complete body, not processed yet
+      retry-*   what could not be opened before; tried again in silence
+    A file is removed only after all it had is saved in data/.
+    """
+    PENDING_DIR.mkdir(parents=True, exist_ok=True)
+    total, new_failures = 0, 0
+    with open(PENDING_DIR / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # one at a time: a manual run may meet the background job
+        stale = time.time() - STALE_FETCH_SEC
+        for path in sorted(PENDING_DIR.iterdir()):
+            old_fetch = path.name.startswith("fetch.") and path.stat().st_mtime < stale
+            if not (old_fetch or path.name.startswith(("poll-", "retry-"))):
+                continue
+            is_retry = path.name.startswith("retry-")
+            raw = path.read_bytes()
+            try:
+                syncs = json.loads(raw)["syncs"]
+                if not isinstance(syncs, list):
+                    raise ValueError("'syncs' is not a list")
+            except (ValueError, KeyError, TypeError) as e:
+                if b'"syncs"' not in raw:  # empty, or an error page: there is no envelope in it
+                    if raw:
+                        print(f"Ignored an answer that is not from the relay ({len(raw)} bytes)", file=sys.stderr)
+                    path.unlink()
+                elif not is_retry:
+                    new_failures += 1
+                    kept = new_path(PENDING_DIR, "retry")
+                    path.rename(kept)
+                    print(f"FAILED — incomplete answer ({e}), kept in {kept}", file=sys.stderr)
+                continue
+
+            stderr = sys.stderr
+            if is_retry:
+                sys.stderr = open(os.devnull, "w")
+            try:
+                count, failed = process_syncs(syncs, private_key, state, "Retry" if is_retry else "Sync")
+            finally:
+                if is_retry:
+                    sys.stderr.close()
+                sys.stderr = stderr
+            total += count
+            if failed and (count or not is_retry):
+                kept = path if is_retry else new_path(PENDING_DIR, "retry")
+                write_file(kept, json.dumps({"syncs": failed}))
+                if not is_retry:
+                    new_failures += 1
+                    print(f"{len(failed)} sync(s) kept, still encrypted, in {kept}", file=sys.stderr)
+                    path.unlink()
+            elif not failed:
+                path.unlink()
+
+    if total:
+        print(f"Total: {total} envelope(s) saved.")
+    elif not new_failures:
+        print("No syncs to process.")
+
+
+def check():
+    """Everything a poll needs, tested BEFORE it: library, key, state, writable folders."""
+    load_private_key()
+    load_state()
+    for folder in (DATA_DIR, PENDING_DIR):
+        folder.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=folder) as f:
+            f.write(b"x" * 4096)
+    print(PENDING_DIR)
 
 
 def _extract_envelopes(sync_data) -> list:
@@ -218,13 +325,19 @@ def _extract_envelopes(sync_data) -> list:
 
 
 def main():
-    private_key = load_private_key()
-    state = load_state()
-
-    poll_mode = "--poll" in sys.argv
+    os.umask(0o077)  # health data: private to this user
     files = [a for a in sys.argv[1:] if not a.startswith("--")]
 
-    if files:
+    if "--check" in sys.argv:
+        try:
+            check()
+        except (OSError, ValueError, TypeError) as e:
+            print(f"ERROR: {type(e).__name__}: {e}", file=sys.stderr)
+            sys.exit(1)
+    elif "--pending" in sys.argv:
+        process_pending(load_private_key(), load_state())
+    elif files:
+        private_key, state = load_private_key(), load_state()
         # Decrypt from file(s)
         for fpath in files:
             with open(fpath) as f:
@@ -237,22 +350,23 @@ def main():
     elif not sys.stdin.isatty():
         # Read from stdin
         raw = sys.stdin.read()
-        input_json = json.loads(raw)
-
-        if poll_mode and "syncs" in input_json:
-            process_poll_response(input_json, private_key, state)
-        elif "epk" in input_json:
-            plaintext = decrypt_envelope(input_json, private_key, state)
-            # Output plaintext to stdout
-            sys.stdout.buffer.write(plaintext)
+        try:
+            envelope = json.loads(raw)
+        except ValueError:
+            envelope = None
+        if "--poll" not in sys.argv and isinstance(envelope, dict) and "epk" in envelope:
+            # Single envelope: output plaintext to stdout
+            sys.stdout.buffer.write(decrypt_envelope(envelope, load_private_key(), load_state()))
         else:
-            # Assume poll response
-            process_poll_response(input_json, private_key, state)
+            # A poll answer. The relay has already deleted it: keep it first.
+            write_file(new_path(PENDING_DIR, "poll"), raw)
+            process_pending(load_private_key(), load_state())
     else:
         print("Usage:")
         print("  python3 decrypt_sync_v5.py <envelope.json>")
         print("  cat envelope.json | python3 decrypt_sync_v5.py")
         print("  curl ... | python3 decrypt_sync_v5.py --poll")
+        print("  python3 decrypt_sync_v5.py --check | --pending")
         sys.exit(1)
 
 

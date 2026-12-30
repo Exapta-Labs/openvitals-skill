@@ -82,7 +82,8 @@ echo "[6] Fetch, decrypt and save"
 if [ -f "$BASE/relay-config.json" ]; then
     LOG="${HEALTHSYNC_POLLER_LOG:-$BASE/sync_poller.log}"
     lines=$(cat "$LOG" 2>/dev/null | wc -l)
-    if bash "$SK/sync_poller.sh"; then
+    bash "$SK/sync_poller.sh"; rc=$?
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 4 ]; then
         warning=$(tail -n +$((lines + 1)) "$LOG" 2>/dev/null | grep "WARN: poll-v5" | tail -1)
         fp=$(python3 -c "import json; print(json.load(open('$BASE/state.json'))['fingerprint'])" 2>/dev/null)
         DATA="${HEALTHSYNC_DATA_DIR:-$BASE/data}"
@@ -98,10 +99,9 @@ if [ -f "$BASE/relay-config.json" ]; then
             info "  → if it stays empty, the app is not sending to this agent (see SKILL.md § 6)."
         fi
         [ -z "$warning" ] || bad "the relay did not answer the fetch, try again later: $warning"
-        waiting=$(grep -lsF "${fp:-none}" "$BASE"/pending/retry-* 2>/dev/null | wc -l | tr -d ' ')
-        [ "$waiting" -eq 0 ] || bad "$waiting batch(es) could not be opened; kept in $BASE/pending (reason in $LOG)"
+        [ "$rc" -eq 0 ] || bad "$(grep -o 'STUCK: .*' "$LOG" 2>/dev/null | tail -1) (reason in $LOG)"
     else
-        bad "cannot decrypt or renew the token, so nothing was fetched:"
+        bad "cannot decrypt, save or renew the token:"
         tail -4 "$LOG" 2>/dev/null | while IFS= read -r line; do info "$line"; done
     fi
 fi

@@ -45,7 +45,8 @@ BODY="$(mktemp "$PENDING/fetch.XXXXXX")" || { log "ERROR: cannot write in $PENDI
 
 poll_call() {
   # writes the response body to $BODY, prints the HTTP status code
-  curl -s -o "$BODY" -w "%{http_code}" -m 25 -H "Authorization: Bearer $POLL_TOKEN" "$RELAY/api/poll-v5" 2>/dev/null
+  # -N: what has arrived is on disk at once, even if this process is killed
+  curl -s -N -o "$BODY" -w "%{http_code}" -m 25 -H "Authorization: Bearer $POLL_TOKEN" "$RELAY/api/poll-v5" 2>/dev/null
 }
 
 # A damaged config (no address or token) is repaired like a dead token.
@@ -68,33 +69,34 @@ if [ "$HTTP" = "401" ] || [ "$HTTP" = "403" ] || [ "$HTTP" = "404" ]; then
   fi
 fi
 
-if [ "$HTTP" != "200" ]; then
-  log "WARN: poll-v5 HTTP $HTTP (not 200), skipping this cycle"
+if [ "$HTTP" = "200" ]; then
+  # Complete: give it its final name.
+  mv "$BODY" "$PENDING/poll-$(date -u +%Y-%m-%dT%H-%M-%SZ)-$$.json"
+else
+  log "WARN: poll-v5 HTTP $HTTP (not 200), nothing fetched this cycle"
   rm -f "$BODY"
-  exit 0
 fi
 
-# Complete: give it its final name, then process it together with anything left
-# from earlier cycles. One poison item can't choke the rest of the batch.
-mv "$BODY" "$PENDING/poll-$(date -u +%Y-%m-%dT%H-%M-%SZ)-$$.json"
+# Process it together with anything left from earlier cycles. One poison item
+# can't choke the rest of the batch.
 OUT=$("$PY" "$SK/decrypt_sync_v5.py" --pending 2>&1)
 RC=$?
-if [ $RC -eq 0 ]; then
-  case "$OUT" in
-    *"No syncs"*) : ;;          # idle, don't spam the log
-    *)
-      log "polled: $OUT"
-      # Heartbeat: record the last cycle that actually drained items, so an
-      # operator can confirm from the AGENT side that draining works (the relay
-      # /api/admin/health-v5 endpoint shows the same thing from the OUTSIDE).
-      case "$OUT" in *"Total:"*)
-      printf '{"at":"%s","result":%s}\n' "$(date -u +%FT%TZ)" \
-        "$(printf '%s' "$OUT" | "$PY" -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))' 2>/dev/null || echo '""')" \
-        > "$WS/last_drain.json" 2>/dev/null || true
-      ;; esac
-      ;;
-  esac
-else
-  log "ERROR rc=$RC: $OUT"
-fi
-exit 0
+
+# Heartbeat: record the last cycle that actually drained items, so an operator
+# can confirm from the AGENT side that draining works (the relay
+# /api/admin/health-v5 endpoint shows the same thing from the OUTSIDE).
+case "$OUT" in *"Total:"*)
+  printf '{"at":"%s","result":%s}\n' "$(date -u +%FT%TZ)" \
+    "$(printf '%s' "$OUT" | "$PY" -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))' 2>/dev/null || echo '""')" \
+    > "$WS/last_drain.json" 2>/dev/null || true
+;; esac
+
+# Exit 4: a file in pending/ could not be emptied. The next cycle fetches all the
+# same: the relay drops what waits over 24 h, so stopping because of one bad file
+# would lose good days. The failure stays visible in the exit code and the log.
+case "$RC" in
+  0) case "$OUT" in *"No syncs"*) : ;; *) log "polled: $OUT" ;; esac ;;   # idle: don't spam the log
+  4) [ "$(tail -1 "$LOG" 2>/dev/null | cut -c21-)" = "$OUT" ] || log "$OUT" ;;   # said once, not every cycle
+  *) log "ERROR rc=$RC: $OUT"; exit 1 ;;
+esac
+exit "$RC"

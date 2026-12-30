@@ -10,23 +10,27 @@ other host, so no test can reach a real relay or a real scheduler.
     python3 tests/test_no_data_loss.py        (needs the `cryptography` package)
 """
 import base64
+import fcntl
 import json
 import os
 import plistlib
 import re
 import shutil
+import signal
 import site
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -56,6 +60,8 @@ class FakeRelay:
         self.queue, self.polls, self.registrations = [], 0, 0
         self.tokens = {"access": None, "poll": None}
         self.fail = {}  # path -> (status, body) to answer instead
+        self.pause = None  # send all but the end of the next answer, then wait for this event
+        self.published = None  # the last connect payload that was registered
         relay = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -67,6 +73,11 @@ class FakeRelay:
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
+                if relay.pause and self.path.startswith("/api/poll-v5"):
+                    self.wfile.write(raw[:-40])
+                    self.wfile.flush()
+                    relay.pause.wait(20)
+                    return
                 self.wfile.write(raw)
 
             def handle_any(self):
@@ -87,7 +98,7 @@ class FakeRelay:
                 if path == "/api/rotate-v5" and self.command == "POST":
                     return self.answer(200, {"status": "ok", "new_fingerprint": body["new_fingerprint"]})
                 if path == "/api/register-v5" and self.command == "POST":
-                    relay.registered = body["id"]
+                    relay.registered, relay.published = body["id"], body
                     relay.registrations += 1
                     n = relay.registrations
                     relay.tokens = {"access": f"access-{n}", "poll": f"poll-{n}"}
@@ -166,6 +177,21 @@ class Case(unittest.TestCase):
     def send(self, *days, **extra):
         for day in days:
             self.relay.queue.append({"sync_id": f"s-{day}", "data": self.envelope(day, **extra)})
+
+    def send_batch(self, first, count, **extra):
+        """One send with several days, as the app does for its history. Returns the days."""
+        days = [str(date.fromisoformat(first) + timedelta(n)) for n in range(count)]
+        state = json.loads((self.ws / "state.json").read_text())
+        self.relay.queue.append({"sync_id": f"b-{first}", "data": {
+            "v": 5, "id": state["id"], "fingerprint": state["fingerprint"], "batch_id": f"b-{first}",
+            "envelopes": [self.envelope(day, **extra) for day in days]}, "timestamp": 1})
+        return days
+
+    def take_answer(self):
+        """What the next poll would return, taken off the queue."""
+        body = json.dumps({"syncs": self.relay.queue}).encode()
+        self.relay.queue = []
+        return body
 
     def spoil(self, index=0):
         self.relay.queue[index]["data"]["ciphertext"] = base64.b64encode(b"x" * 40).decode()
@@ -247,14 +273,30 @@ class CheckPairing(Case):
         (self.ws / "data/sync-2026-01-01.json").write_text('{"day": "2026-01-01"}')
         self.assertIn("nothing received yet", self.run_cmd("bash", SCRIPTS / "check_pairing.sh").stdout)
 
-    def test_self_check_ignores_leftovers_of_another_identity(self):
+    def test_self_check_reports_leftovers_of_any_identity(self):
         self.pair()
-        self.send("2026-01-01")
+        self.send_batch("2026-01-01", 3)
         (self.ws / "pending").mkdir(exist_ok=True)
         (self.ws / "pending/retry-old.json").write_text(
             json.dumps({"syncs": [{"data": {"epk": "x", "fingerprint": "f" * 64}}]}))
-        r = self.run_cmd("bash", SCRIPTS / "check_pairing.sh")
-        self.assertEqual(r.returncode, 0, r.stdout)
+        for _ in range(2):  # said again when nothing new was logged
+            r = self.run_cmd("bash", SCRIPTS / "check_pairing.sh")
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("✅  data arrives", r.stdout)
+            self.assertIn("retry-old.json", r.stdout)
+
+    def test_self_check_fails_on_an_unreadable_file(self):
+        self.pair()
+        days = self.send_batch("2026-01-01", 3)
+        (self.ws / "pending").mkdir(exist_ok=True)
+        bad = self.ws / "pending/poll-0000.json"
+        for spoil in (lambda: (bad.write_text("{}"), bad.chmod(0)),
+                      lambda: (bad.chmod(0o600), bad.write_text('{"syncs"'))):
+            spoil()
+            r = self.run_cmd("bash", SCRIPTS / "check_pairing.sh")
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertRegex(r.stdout, r"❌ .*poll-0000\.json")
+            self.assertEqual(self.saved_days(), days)
 
 
 class StaleStateStep(Case):
@@ -398,18 +440,20 @@ class Pollers(Case):
 
     @for_each_poller
     def test_what_cannot_be_opened_is_kept_and_retried(self, script):
-        self.send("2026-01-01", "2026-01-02")
-        state = self.ws / "state.json"
-        good = state.read_text()
-        state.write_text(json.dumps({**json.loads(good), "fingerprint": "0" * 64}))
-        self.run_cmd("bash", script)
+        days = self.send_batch("2026-01-01", 3)
+        self.run_cmd("python3", SCRIPTS / "connect_qr_v5.py", "--force")
+        [copy] = self.ws.glob("identity-backup-*")
+        copy.rename(self.tmp / "away")
+        r = self.run_cmd("bash", script)
+        self.assertNotEqual(r.returncode, 0)
         self.assertEqual(self.relay.polls, 1)
         self.assertEqual(self.saved_days(), [])
         self.assertEqual(len(self.pending()), 1)
         self.assertEqual(stat.S_IMODE(self.pending()[0].stat().st_mode), 0o600)
-        state.write_text(good)
-        self.run_cmd("bash", script)
-        self.assertEqual(self.saved_days(), ["2026-01-01", "2026-01-02"])
+        (self.tmp / "away").rename(copy)
+        r = self.run_cmd("bash", script)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.saved_days(), days)
         self.assertEqual(self.pending(), [])
 
     @for_each_poller
@@ -557,6 +601,430 @@ class Pollers(Case):
         self.assertEqual(len(self.pending()), 1)
         self.run_cmd(*cmd, stdin='{"syncs":[]}')
         self.assertEqual(self.saved_days(), ["2026-01-01"])
+
+
+class CutAnswers(Case):
+    """What arrived is saved envelope by envelope, not send by send."""
+
+    @for_each_poller
+    def test_whole_envelopes_of_a_cut_batch_are_saved(self, script):
+        days = self.send_batch("2026-01-01", 13)
+        self.relay.fail = {"/api/poll-v5": (200, self.take_answer()[:-150])}
+        r = self.run_cmd("bash", script)
+        self.assertEqual(self.saved_days(), days[:12])
+        self.assertNotEqual(r.returncode, 0)
+        [kept] = self.pending()
+        self.assertEqual(kept.read_text().count("epk"), 1)
+        self.relay.fail = {}
+        self.assertNotEqual(self.run_cmd("bash", script).returncode, 0)
+        self.assertEqual(self.saved_days(), days[:12])  # none saved twice
+
+    @for_each_poller
+    def test_cut_batch_stuck_since_an_earlier_version(self, script):
+        first, second = self.send_batch("2026-01-01", 3), self.send_batch("2026-02-01", 13)
+        cut = json.dumps(self.relay.queue[1])[:-150]
+        (self.ws / "pending").mkdir(exist_ok=True)
+        (self.ws / "pending/retry-old.json").write_text(json.dumps({"syncs": [self.relay.queue[0], cut]}))
+        self.relay.queue = []
+        self.run_cmd("bash", script)
+        self.assertEqual(self.saved_days(), first + second[:12])
+        self.assertEqual(self.pending()[0].read_text().count("epk"), 1)
+
+    def test_damage_in_the_middle_costs_one_envelope(self):
+        self.pair()
+        days = self.send_batch("2026-01-01", 5) + self.send_batch("2026-02-01", 5)
+        body = self.take_answer().decode()
+        third = [m.start() for m in re.finditer('"epk"', body)][2]
+        self.run_cmd("python3", SCRIPTS / "decrypt_sync_v5.py", "--poll", stdin=body[:third] + body[third + 8:])
+        self.assertEqual(self.saved_days(), days[:2] + days[3:])
+
+    def test_cut_wherever_it_is(self):
+        """Every envelope that arrived whole is saved, and a loss is never silent."""
+        self.pair()
+        days = self.send_batch("2026-01-01", 2) + self.send_batch("2026-02-01", 2)
+        body = self.take_answer().decode()
+        ends = [m.end() for m in re.finditer(r'"ciphertext": "[^"]*"}', body)]
+        for cut in sorted({c for end in ends for c in (end - 1, end, end + 1, end + 2, end + 20)} | {30, len(body) - 1}):
+            with self.subTest(cut=cut):
+                for f in [*(self.ws / "data").glob("*.json"), *self.pending()]:
+                    f.unlink()
+                r = self.run_cmd("python3", SCRIPTS / "decrypt_sync_v5.py", "--poll", stdin=body[:cut])
+                self.assertEqual(self.saved_days(), days[:sum(end <= cut for end in ends)])
+                self.assertEqual(r.returncode, 0 if cut == len(body) - 1 else 4, r.stdout + r.stderr)
+
+    @for_each_poller
+    def test_killed_during_the_download(self, script):
+        for n, sig in enumerate((signal.SIGTERM, signal.SIGKILL)):
+            before = self.saved_days()
+            days = self.send_batch(f"2026-0{n + 1}-01", 3)
+            self.relay.pause = threading.Event()
+            p = subprocess.Popen(["bash", str(script)], env=self.env, cwd=self.tmp, start_new_session=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.time() + 20
+            while self.relay.queue and time.time() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.5)
+            os.killpg(p.pid, sig)
+            p.wait()
+            self.relay.pause.set()
+            self.relay.pause = None
+            for f in self.pending():
+                os.utime(f, (1, 1))
+            self.run_cmd("bash", script)
+            self.assertEqual(self.saved_days(), sorted(before + days[:2]))
+            for f in self.pending():
+                f.unlink()
+
+
+class Room(Case):
+    """No fetch without room for the largest answer."""
+
+    def disk(self, free, only=""):
+        """From now on, folders with this name are on a disk with this much free space."""
+        patch = self.tmp / "disk.py"
+        patch.write_text(
+            "import os, runpy, shutil, sys\n"
+            "real = shutil.disk_usage\n"
+            f"shutil.disk_usage = lambda p: real(p)._replace(free={free}) if {only!r} in str(p) else real(p)\n"
+            "sys.argv = sys.argv[1:]\n"
+            "sys.path.insert(0, os.path.dirname(sys.argv[0]))\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        self.stub("python3", f'case "$1" in *decrypt_sync_v5.py) set -- "{patch}" "$@" ;; esac\n'
+                             f'exec "{sys.executable}" "$@"')
+
+    @for_each_poller
+    def test_no_room_no_fetch(self, script):
+        days = self.send_batch("2026-01-01", 13)
+        for only in ("/data", "/pending"):
+            self.disk(4 * 1024 * 1024, only)
+            r = self.run_cmd("bash", script)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(self.relay.polls, 0)
+            log = self.ws / "sync_poller.log"
+            self.assertIn("free space", r.stderr + (log.read_text() if log.exists() else ""))
+        self.disk(64 * 1024 * 1024)
+        self.assertEqual(self.run_cmd("bash", script).returncode, 0)
+        self.assertEqual(self.saved_days(), days)
+
+    def test_the_largest_answer_fits_in_the_room_required(self):
+        """Ten sends of 256 KB, the limit of the relay: how much disk do they take at the worst moment?"""
+        self.pair()
+        for n in range(10):
+            self.send_batch(f"2026-0{n % 9 + 1}-{n + 1:02}", 15, samples=[{"t": i, "v": 1.5} for i in range(400)])
+        size = max(len(json.dumps(s, separators=(",", ":"))) for s in self.relay.queue)
+        self.assertGreater(size, 150_000)
+        body = len(json.dumps({"syncs": self.relay.queue}))
+        self.assertEqual(self.run_cmd("bash", SCRIPTS / "sync_poller.sh").returncode, 0)
+        saved = sum(f.stat().st_size for f in (self.ws / "data").glob("sync-*.json"))
+        source = (SCRIPTS / "decrypt_sync_v5.py").read_text(encoding="utf-8")
+        required = eval(re.search(r"MIN_FREE_BYTES = (.*)", source).group(1))
+        self.assertLess((2 * body + saved) * 262144 / size, required)  # body, retry copy and data
+
+
+class Stuck(Case):
+    """A file that cannot be emptied is a visible failure, and does not stop the good ones."""
+
+    @for_each_poller
+    def test_unreadable_file_does_not_hold_the_others(self, script):
+        first = self.send_batch("2026-01-01", 3)
+        (self.ws / "pending").mkdir(exist_ok=True)
+        bad = self.ws / "pending/poll-0000.json"
+        bad.write_text(json.dumps({"syncs": self.relay.queue}))
+        bad.chmod(0)
+        self.relay.queue = []
+        second = self.send_batch("2026-02-01", 3)
+        r = self.run_cmd("bash", script)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertEqual(self.saved_days(), second)
+        third = self.send_batch("2026-03-01", 3)  # it goes on fetching
+        self.assertEqual(self.run_cmd("bash", script).returncode, 4)
+        self.assertEqual(self.saved_days(), second + third)
+        bad.chmod(0o600)
+        self.assertEqual(self.run_cmd("bash", script).returncode, 0)
+        self.assertEqual(self.saved_days(), first + second + third)
+
+    @for_each_poller
+    def test_also_when_the_relay_does_not_answer(self, script):
+        days = self.send_batch("2026-01-01", 3)
+        (self.ws / "pending").mkdir(exist_ok=True)
+        (self.ws / "pending/poll-1.json").write_bytes(self.take_answer())
+        (self.ws / "pending/poll-2.json").write_text('{"syncs"')
+        self.relay.fail = {"/api/poll-v5": (429, {"error": "rate_limited"})}
+        self.assertEqual(self.run_cmd("bash", script).returncode, 4)
+        self.assertEqual(self.saved_days(), days)
+
+    def test_the_log_says_it_once(self):
+        self.pair()
+        (self.ws / "pending").mkdir(exist_ok=True)
+        (self.ws / "pending/poll-1.json").write_text('{"syncs"')
+        for _ in range(3):
+            self.assertEqual(self.run_cmd("bash", SCRIPTS / "sync_poller.sh").returncode, 4)
+        self.assertEqual((self.ws / "sync_poller.log").read_text().count("STUCK"), 1)
+
+    def test_notes_are_written_all_the_same(self):
+        self.pair()
+        self.send_batch("2026-01-01", 2, activity={"steps": 5000})
+        (self.ws / "pending").mkdir(exist_ok=True)
+        (self.ws / "pending/poll-1.json").write_text('{"syncs"')
+        vault = self.tmp / "vault"
+        vault.mkdir()
+        r = self.run_cmd("bash", SCRIPTS / "poll_and_process_v5.sh", HEALTHSYNC_VAULT_PATH=str(vault))
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertEqual(len(list(vault.rglob("health-2026-01-0*.md"))), 2)
+
+
+# Runs a script and kills it just before its N-th change on disk.
+DIE_AT = """
+import builtins, io, os, pathlib, runpy, shutil, sys
+left, script = int(sys.argv[1]), sys.argv[2]
+sys.argv = sys.argv[2:]
+sys.path.insert(0, os.path.dirname(script))
+def step(f, when=lambda *a, **k: True):
+    def run(*a, **k):
+        global left
+        if when(*a, **k):
+            left -= 1
+            if left == 0:
+                sys.stdout.flush(); os._exit(9)
+        return f(*a, **k)
+    return run
+def writes(f, mode="r", *a, **k):
+    return "w" in mode and not str(f).startswith("/dev/")
+builtins.open = io.open = step(io.open, writes)
+for module, name in ((os, "replace"), (os, "rename"), (os, "mkdir"), (shutil, "copy2"), (shutil, "rmtree"),
+                     (pathlib.Path, "write_text"), (pathlib.Path, "write_bytes")):
+    setattr(module, name, step(getattr(module, name)))
+runpy.run_path(script, run_name="__main__")
+"""
+
+
+class Interrupted(Case):
+    """A change of keys that dies half way is finished or undone; nothing published is wrong."""
+
+    def die_at(self, n, script, *args):
+        return self.run_cmd("python3", "-c", DIE_AT, n, SCRIPTS / script, *args).returncode
+
+    def key_on_disk(self):
+        key = serialization.load_pem_private_key(
+            (self.ws / "secrets/encryption_private_key_v5.pem").read_bytes(), None)
+        return base64.b64encode(key.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode()
+
+    def assert_published_is_right(self):
+        """The code for the phone and what the relay is told: the key on disk, or nothing."""
+        r = self.run_cmd("python3", SCRIPTS / "connect_hex_v5.py")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        code = json.loads(bytes.fromhex(re.search(r"\b7b[0-9a-f]{100,}", r.stdout).group(0)))
+        self.assertEqual(code["enc"]["publicKeyBase64"], self.key_on_disk())
+        self.assertEqual(self.run_cmd("python3", SCRIPTS / "register_v5.py").returncode, 0)
+        self.assertEqual(self.relay.published, code)
+        r = self.run_cmd("python3", SCRIPTS / "connect_qr_v5.py")
+        self.assertIn("Reusing", r.stdout)
+        self.assertEqual(json.loads((self.ws / "connect-qr.json").read_text()), code)
+        self.assertEqual(json.loads((self.ws / "state.json").read_text())["fingerprint"], code["fingerprint"])
+
+    def everywhere(self, script, *args):
+        n = 0
+        while True:
+            n += 1
+            self.ws.exists() and self.ws.rename(self.tmp / f"before-{n}")
+            self.relay.queue = []
+            self.pair()
+            old = self.send_batch("2026-01-01", 3)
+            before = {f.read_bytes() for f in self.ws.rglob("*.pem")}
+            code = self.die_at(n, script, *args)
+            with self.subTest(step=n):
+                self.assertEqual(self.run_cmd("bash", SCRIPTS / "sync_poller.sh").returncode, 0)
+                self.assert_published_is_right()
+                self.assertEqual(self.saved_days(), old)
+                new = self.send_batch("2026-02-01", 3)  # sealed with what is published now
+                self.assertEqual(self.run_cmd("bash", SCRIPTS / "sync_poller.sh").returncode, 0)
+                self.assertEqual(self.saved_days(), old + new)
+                self.assertLessEqual(before, {f.read_bytes() for f in self.ws.rglob("*.pem")})  # no key is gone
+            if code != 9:
+                self.assertEqual(code, 0)
+                return self.assertGreater(n, 5)
+
+    def test_rotation(self):
+        self.everywhere("rotate_v5.py", "--yes")
+
+    def test_new_identity(self):
+        self.everywhere("connect_qr_v5.py", "--force")
+
+    def test_first_pairing(self):
+        for n in range(1, 40):
+            self.ws.exists() and self.ws.rename(self.tmp / f"before-{n}")
+            code = self.die_at(n, "connect_qr_v5.py")
+            with self.subTest(step=n):
+                self.pair()
+                self.assert_published_is_right()
+            if code != 9:
+                return
+
+    def test_onboarding(self):
+        for n in range(1, 40):
+            self.ws.exists() and self.ws.rename(self.tmp / f"before-{n}")
+            self.relay.queue = []
+            self.pair()
+            old = self.send_batch("2026-01-01", 2)
+            code = self.die_at(n, "onboard_v5.py", "--force")
+            with self.subTest(step=n):
+                self.assertEqual(self.run_cmd("bash", SCRIPTS / "sync_poller.sh").returncode, 0)
+                self.assertEqual(self.saved_days(), old)
+                self.assert_published_is_right()
+            if code != 9:
+                return
+
+    def left_by_an_earlier_version(self, *new):
+        """The files of the old identity, with these ones already replaced. Returns the new identity's folder."""
+        self.pair()
+        other = self.tmp / "other"
+        shutil.copytree(self.ws, other)
+        self.run_cmd("python3", SCRIPTS / "connect_qr_v5.py", "--force")
+        self.ws.rename(self.tmp / "new")
+        other.rename(self.ws)
+        copy = self.ws / "identity-backup-20260101-000000"
+        shutil.copytree(self.tmp / "new", self.tmp / "staged", ignore=shutil.ignore_patterns("identity-*"))
+        shutil.copytree(self.ws, copy)
+        for name in new:
+            shutil.copy2(self.tmp / "new" / name, self.ws / name)
+        return self.tmp / "staged"
+
+    SIGN, KEY = "secrets/signing_private_key_v5.pem", "secrets/encryption_private_key_v5.pem"
+
+    def test_earlier_version_died_after_the_keys_of_a_new_identity(self):
+        for new in ([self.SIGN], [self.SIGN, self.KEY]):
+            with self.subTest(new=new):
+                self.setUp()
+                self.left_by_an_earlier_version(*new)
+                self.assertEqual(self.run_cmd("bash", SCRIPTS / "check_token.sh").returncode, 0)
+                old = self.send_batch("2026-01-01", 3)
+                orphan = (self.ws / self.SIGN).read_bytes()
+                self.assertEqual(self.run_cmd("bash", SCRIPTS / "sync_poller.sh").returncode, 0)
+                self.assertEqual(self.saved_days(), old)
+                self.assert_published_is_right()
+                self.assertIn(orphan, [f.read_bytes() for f in self.ws.rglob("*.pem")])
+
+    def test_earlier_version_died_during_a_rotation(self):
+        for new in ([self.SIGN], [self.SIGN, self.KEY], [self.SIGN, self.KEY, "state.json"]):
+            with self.subTest(new=new):
+                self.setUp()
+                staged = self.left_by_an_earlier_version(*new)
+                fingerprint = json.loads((staged / "state.json").read_text())["fingerprint"]
+                staged.rename(self.ws / "identity-backup-20260101-000001-unconfirmed-rotation")
+                self.run_cmd("bash", SCRIPTS / "sync_poller.sh")
+                self.assert_published_is_right()
+                self.assertEqual(self.relay.published["fingerprint"], fingerprint)
+
+    @for_each_poller
+    def test_key_of_nobody_fetches_and_publishes_nothing(self, script):
+        self.send_batch("2026-01-01", 3)
+        (self.ws / self.KEY).write_bytes(X25519PrivateKey.generate().private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        before, self.relay.published = self.identity(), None
+        self.assertNotEqual(self.run_cmd("bash", script).returncode, 0)
+        self.assertEqual(self.relay.polls, 0)
+        for name in ("connect_qr_v5.py", "connect_hex_v5.py", "register_v5.py", "rotate_v5.py"):
+            r = self.run_cmd("python3", SCRIPTS / name, *(["--yes"] if name == "rotate_v5.py" else []))
+            self.assertNotEqual(r.returncode, 0, name)
+            self.assertIn("does not match", r.stdout + r.stderr, name)
+        self.assertIsNone(self.relay.published)
+        self.assertEqual(self.identity(), before)
+
+    def other_signing_key(self):
+        (self.ws / self.SIGN).write_bytes(Ed25519PrivateKey.generate().private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+
+    def cycle(self, *days, code=0):
+        r = self.run_cmd("bash", SCRIPTS / "sync_poller.sh")
+        self.assertEqual(r.returncode, code, (self.ws / "sync_poller.log").read_text())
+        self.assertEqual(self.saved_days(), sorted(days))
+
+    def test_the_identity_in_use_is_not_undone(self):
+        # state.json and the encryption key agree; the other two files are of the identity before it.
+        self.pair()
+        old_code = (self.ws / "connect-qr.json").read_bytes()
+        self.run_cmd("python3", SCRIPTS / "connect_qr_v5.py", "--force")
+        (self.ws / "connect-qr.json").write_bytes(old_code)
+        self.other_signing_key()
+        state = (self.ws / "state.json").read_bytes()
+        self.cycle(*self.send_batch("2026-01-01", 2))
+        self.assertEqual((self.ws / "state.json").read_bytes(), state)
+        self.assert_published_is_right()
+
+    def test_a_copy_with_another_signing_key_still_opens_its_envelopes(self):
+        self.pair()
+        self.other_signing_key()
+        days = self.send_batch("2026-01-01", 2)
+        self.run_cmd("python3", SCRIPTS / "connect_qr_v5.py", "--force")
+        self.cycle(*days)
+
+    def test_short_state_and_no_signing_key(self):
+        self.pair()
+        days, code = self.send_batch("2026-01-01", 2), (self.ws / "connect-qr.json").read_bytes()
+        state = json.loads((self.ws / "state.json").read_text())
+        (self.ws / "state.json").write_text(json.dumps({k: state[k] for k in ("version", "id", "fingerprint")}))
+        (self.ws / self.SIGN).unlink()
+        self.cycle(*days)
+        self.assertEqual((self.ws / "connect-qr.json").read_bytes(), code)
+        self.assert_published_is_right()
+
+    def test_tidying_that_cannot_be_written_does_not_stop_the_poller(self):
+        self.pair()
+        self.cycle()
+        days = self.send_batch("2026-01-01", 2)
+        connect = json.loads((self.ws / "connect-qr.json").read_text())
+        (self.ws / "connect-qr.json").write_text(json.dumps({**connect, "id": "ahs_other", "fingerprint": "0" * 64}))
+        self.relay.published = None
+        self.ws.chmod(0o500)
+        self.addCleanup(self.ws.chmod, 0o700)
+        self.cycle(*days)
+        for name in ("connect_hex_v5.py", "register_v5.py"):  # but nothing wrong is published
+            self.assertNotEqual(self.run_cmd("python3", SCRIPTS / name).returncode, 0)
+        self.assertIsNone(self.relay.published)
+
+    def test_links_to_another_disk_are_kept(self):
+        self.pair()
+        disk = self.tmp / "disk"
+        disk.mkdir()
+        names = ("state.json", self.SIGN, self.KEY)
+        for name in names:
+            (self.ws / name).rename(disk / Path(name).name)
+            (self.ws / name).symlink_to(disk / Path(name).name)
+        before = [(disk / Path(n).name).read_bytes() for n in names]
+        self.assertEqual(self.run_cmd("python3", SCRIPTS / "rotate_v5.py", "--yes").returncode, 0)
+        for name, old in zip(names, before):
+            self.assertTrue((self.ws / name).is_symlink())
+            self.assertNotEqual((disk / Path(name).name).read_bytes(), old)
+
+    def test_leftover_state_without_keys_is_no_identity(self):
+        for left in ({}, {"version": 4, "id": "old", "fingerprint": "old"}):
+            with self.subTest(left=left):
+                self.setUp()
+                self.ws.mkdir(parents=True)
+                (self.ws / "state.json").write_text(json.dumps(left))
+                self.pair()
+
+    def test_keys_change_while_a_poller_waits_for_its_turn(self):
+        self.pair()
+        self.cycle()
+        with open(self.ws / "pending/.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = subprocess.Popen(["python3", str(SCRIPTS / "decrypt_sync_v5.py"), "--pending"], env=self.env,
+                                 cwd=self.tmp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            time.sleep(2)
+            self.run_cmd("python3", SCRIPTS / "connect_qr_v5.py", "--force")
+            days = self.send_batch("2026-01-01", 2)
+            (self.ws / "pending/poll-1.json").write_bytes(self.take_answer())
+        out = p.communicate(timeout=30)[0]
+        self.assertEqual(p.returncode, 0, out)
+        self.assertEqual(self.saved_days(), days)
+
+    def test_the_picture_of_another_identity_is_set_aside(self):
+        self.pair()
+        (self.ws / "connect-qr.png").write_bytes(b"old picture")
+        self.assertEqual(self.run_cmd("python3", SCRIPTS / "rotate_v5.py", "--yes").returncode, 0)
+        self.assertFalse((self.ws / "connect-qr.png").exists())
 
 
 class Folders(Case):

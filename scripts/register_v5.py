@@ -24,7 +24,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from workspace import workspace
+from workspace import IdentityError, current_identity, workspace
 
 BASE_DIR = workspace()
 CONNECT_JSON = BASE_DIR / "connect-qr.json"
@@ -41,6 +41,16 @@ def main():
     # 1. Read connect payload
     if not CONNECT_JSON.exists():
         print("ERROR: connect-qr.json not found. Run connect_qr_v5.py first.")
+        sys.exit(1)
+
+    # Never publish a code that does not match the private key on disk.
+    try:
+        current_identity(BASE_DIR, publish=True)
+    except ImportError:
+        print("ERROR: 'cryptography' package required. Install: python3 -m pip install --user cryptography (add --break-system-packages if it answers 'externally-managed-environment')")
+        sys.exit(1)
+    except (IdentityError, OSError) as e:
+        print(f"ERROR: {e}")
         sys.exit(1)
 
     with open(CONNECT_JSON) as f:

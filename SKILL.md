@@ -249,10 +249,10 @@ bash "$SKILL_DIR/scripts/poll_and_process_v5.sh"
 
 What it does (idempotent, safe to schedule):
 
-1. Confirms that it can decrypt and save (library, key, writable folders). If not, it stops **without** polling
+1. Confirms that it can decrypt and save (library, a private key that matches the identity, writable folders with 16 MB free). If not, it stops **without** polling
 2. `GET /api/poll-v5` with the agent's `poll_token` from `relay-config.json`, straight into `pending/`
 3. Decrypts each envelope via `decrypt_sync_v5.py` (X25519 ECDH + HKDF-SHA256 + ChaCha20-Poly1305)
-4. Writes plaintext JSON to `~/.openclaw/workspace/healthsync-server/data/sync-<UTC time>.json`. What could not be opened stays, still encrypted, in `pending/retry-*.json` and is tried again on every cycle
+4. Writes plaintext JSON to `~/.openclaw/workspace/healthsync-server/data/sync-<UTC time>.json`. What could not be opened stays, still encrypted, in `pending/retry-*.json` and is tried again on every cycle. While such a file exists the exit code is 4: the rest was saved, and it goes on fetching
 5. If `HEALTHSYNC_VAULT_PATH` is set, runs `process_sync.sh` to write one Obsidian note per day of data. Processed files move to `data/processed/`
 
 **Important: `poll-v5` is consumable.** Each call removes the syncs it returns from the relay queue (TTL on the relay side is 24h for the queue and 24h for individual sync records). A manual run next to the background job loses nothing, because both save what they fetch (into the same folder, unless `HEALTHSYNC_DATA_DIR` is set for only one of them). Two **machines** with the same keys would each get part of the data.
@@ -290,8 +290,10 @@ you want to customize the supervisor; normal users need none of them.
 > consumes up to 10 items and the relay deletes them). An older version made a
 > throwaway `-o /dev/null` probe to check the status before the real poll, which
 > silently destroyed up to 10 real syncs every cycle. The poller now makes a
-> single poll, only after confirming that it can decrypt, and always keeps the
-> body it fetched. If you write your own consumer, do the same: never discard a
+> single poll, only after confirming that it can decrypt, and keeps what arrives
+> of the body. One case is left: if the relay answers and the connection drops
+> before the answer gets here, those envelopes are gone (the relay does not wait
+> for a confirmation). Send those days again with **Sync History** in the app. If you write your own consumer, do the same: never discard a
 > 200 `poll-v5` body. To test a token use `scripts/check_token.sh`.
 
 Install (launchd, macOS):
@@ -416,7 +418,7 @@ signed with the **OLD** signing key (continuity proof) and POSTed to
 `/api/rotate-v5` with `Bearer <access_token>`. On success the relay swaps the
 device's pubkeys+fingerprint (transport tokens unchanged — **do not** re-run
 `register_v5.py`), and appends the cert to an immutable chain. The script then
-copies the old keys to `identity-backup-<date>/`, overwrites the PEMs and updates `state.json` / `connect-qr.json` /
+copies the old keys to `identity-backup-<date>/`, replaces the PEMs and updates `state.json` / `connect-qr.json` /
 `relay-config.json` with the new fingerprint.
 
 The paired iOS app catches up on its own via
@@ -485,7 +487,19 @@ The crypto contract drifted between agent and app. Check:
 3. `ciphertext` field is `sealedBox.ciphertext || tag` concatenated — not separated.
 4. Agent's `secrets/encryption_private_key_v5.pem` matches the `enc.publicKeyBase64` the app used. If you ran `connect_qr_v5.py --force` after the user paired, the phone still seals with the previous keys. `decrypt_sync_v5.py` opens those with the copy in `identity-backup-<date>/`, but redo Step 2.
 
-What could not be opened is not lost: it stays in `pending/` and is tried again on every cycle. Once you are sure a `retry-*.json` can never be opened (its keys are gone), you may delete that file.
+### "STUCK" in `sync_poller.log`, or exit code 4
+
+A file in `pending/` could not be read, opened or emptied. It is kept and tried again on every cycle, new data goes on arriving, and `check_pairing.sh` fails until it is settled. The line names the file and, when there is one, the system error; the reason an envelope did not open is in the log line of the cycle that fetched it.
+
+- **Permission or disk error:** fix it. The next cycle empties the file.
+- **Its keys are missing:** put the `identity-backup-<date>/` folder back in the workspace.
+- **The answer was cut:** the complete envelopes in it were saved, and the broken end cannot be opened. Ask the user to send the days again with **Sync History** in the app.
+
+Once the days are in `data/`, or you are sure that the file can never be opened, move it out of `pending/`.
+
+### "the private key does not match the identity"
+
+The files in the workspace belong to different identities. A change of keys that was interrupted is finished or undone automatically from `identity-backup-*/`; this message means that no copy there fits. Nothing is fetched and no pairing code is shown until it is settled: restore the right `secrets/` and `state.json` from a backup, or create a new identity with `connect_qr_v5.py --force` and pair again.
 
 ### "Connect-qr.json missing" / "state.json not found"
 
@@ -501,7 +515,7 @@ python3 "$SKILL_DIR/scripts/register_v5.py"
 
 ### "cannot decrypt on this machine" in `sync_poller.log`
 
-The poller found out before fetching that it could not open the envelopes, so it left them on the relay, which keeps them for up to 24 hours. The line above says why: most often the `cryptography` package is missing in the `python3` the job uses (common after Homebrew updates Python). Install it (§ 1), or point the job at the right Python: `HEALTHSYNC_PYTHON=/path/to/python3 bash "$SKILL_DIR/scripts/ensure_daemon.sh"`. For days already expired, the user can send them again with **Sync History** in the app.
+The poller found out before fetching that it could not open the envelopes, so it left them on the relay, which keeps them for up to 24 hours. The line above says why: too little free disk space (16 MB are needed), a private key that does not match, or, most often, the `cryptography` package missing in the `python3` the job uses (common after Homebrew updates Python). Install it (§ 1), or point the job at the right Python: `HEALTHSYNC_PYTHON=/path/to/python3 bash "$SKILL_DIR/scripts/ensure_daemon.sh"`. For days already expired, the user can send them again with **Sync History** in the app.
 
 ### Rate limited (HTTP 429)
 
@@ -525,7 +539,7 @@ Every `/api/register-v5` call mints fresh tokens. If both the agent and the app 
 | `…/secrets/encryption_private_key_v5.pem` | local | X25519 private — **never** copy, share, or commit |
 | `…/data/sync-*.json` | local | Decrypted plaintext syncs, one file per day received |
 | `…/pending/` | local | Fetched bodies not saved yet, still encrypted. Emptied by the pollers |
-| `…/identity-backup-*/` | local | Previous keys, copied by `connect_qr_v5.py --force` and `rotate_v5.py`, used to open what was sealed with them. As secret as `secrets/` |
+| `…/identity-backup-*/` | local | Previous keys, copied by `connect_qr_v5.py --force` and `rotate_v5.py`, used to open what was sealed with them and to repair a change of keys that was interrupted. As secret as `secrets/` |
 
 ## 8. Environment variables
 

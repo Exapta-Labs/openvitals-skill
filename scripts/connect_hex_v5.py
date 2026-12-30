@@ -19,7 +19,7 @@ No private keys are included in the output.
 import json
 import sys
 
-from workspace import workspace
+from workspace import IdentityError, current_identity, workspace
 
 BASE_DIR = workspace()
 CONNECT_JSON = BASE_DIR / "connect-qr.json"
@@ -38,6 +38,16 @@ def main():
 
     if not CONNECT_JSON.exists():
         print("ERROR: connect-qr.json not found. Run connect_qr_v5.py first.", file=sys.stderr)
+        sys.exit(1)
+
+    # Never publish a code that does not match the private key on disk.
+    try:
+        current_identity(BASE_DIR, publish=True)
+    except ImportError:
+        print("ERROR: 'cryptography' package required. Install: python3 -m pip install --user cryptography (add --break-system-packages if it answers 'externally-managed-environment')", file=sys.stderr)
+        sys.exit(1)
+    except (IdentityError, OSError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
     with open(CONNECT_JSON) as f:

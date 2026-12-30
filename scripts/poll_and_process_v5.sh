@@ -39,7 +39,7 @@ load_cfg() {
 # Returns the HTTP status (also writes body to $1) for a poll-v5 attempt
 poll_once() {
   local body_file="$1"
-  curl -sS -o "$body_file" -w "%{http_code}" --max-time 20 \
+  curl -sS -N -o "$body_file" -w "%{http_code}" --max-time 20 \
     -H "Authorization: Bearer $POLL_TOKEN" \
     "$RELAY_URL/api/poll-v5"
 }
@@ -71,7 +71,7 @@ main() {
   # A poll deletes what it returns from the relay. So: first make sure we can
   # decrypt and save, and download straight into pending/, where the body stays
   # until everything in it is saved (see decrypt_sync_v5.py).
-  local pending body http
+  local pending body http rc=0
   if ! pending=$("$PY" "$SCRIPT_DIR/decrypt_sync_v5.py" --check); then
     echo "ERROR: cannot decrypt on this machine. NOT polling: envelopes wait on the relay for up to 24 h." >&2
     exit 1
@@ -87,11 +87,12 @@ main() {
   fi
 
   case "$http" in
-    200) : ;;  # ok
+    200)
+      mv "$body" "$pending/poll-$(date -u +%Y-%m-%dT%H-%M-%SZ)-$$.json"
+      ;;
     429)
-      echo "WARN: rate limited (HTTP 429), skipping this tick" >&2
+      echo "WARN: rate limited (HTTP 429), nothing fetched this tick" >&2
       rm -f "$body"
-      exit 0
       ;;
     401|403|404)
       echo "ERROR: poll-v5 still failing after re-register attempt (HTTP $http)" >&2
@@ -107,9 +108,11 @@ main() {
       ;;
   esac
 
-  # Decrypt + save (decrypt_sync_v5.py prints 'No syncs to process.' when empty)
-  mv "$body" "$pending/poll-$(date -u +%Y-%m-%dT%H-%M-%SZ)-$$.json"
-  "$PY" "$SCRIPT_DIR/decrypt_sync_v5.py" --pending
+  # Decrypt + save (decrypt_sync_v5.py prints 'No syncs to process.' when empty).
+  # Exit code 4: something in pending/ could not be opened. The rest was saved, so
+  # go on, and end with that code.
+  "$PY" "$SCRIPT_DIR/decrypt_sync_v5.py" --pending || rc=$?
+  [ "$rc" -eq 0 ] || [ "$rc" -eq 4 ] || exit "$rc"
 
   # Optional: process to Obsidian if vault path provided
   if [ -n "${HEALTHSYNC_VAULT_PATH:-}" ]; then
@@ -117,6 +120,7 @@ main() {
     HEALTHSYNC_VAULT_PATH="$HEALTHSYNC_VAULT_PATH" \
       bash "$SCRIPT_DIR/process_sync.sh"
   fi
+  exit "$rc"
 }
 
 main "$@"

@@ -18,19 +18,39 @@ Flow:
 """
 
 import json
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-BASE_DIR = Path.home() / ".openclaw" / "workspace" / "healthsync-server"
+from workspace import IdentityError, current_identity, workspace
+
+BASE_DIR = workspace()
 CONNECT_JSON = BASE_DIR / "connect-qr.json"
 CONFIG_FILE = BASE_DIR / "relay-config.json"
 
 
+# The relay knows this id with OTHER keys: retrying will not help, a new pairing
+# will. Every other failure (network, 5xx, rate limit) exits 1: try again later.
+EXIT_REFUSED = 3
+
+
 def main():
+    os.umask(0o077)  # relay-config.json holds the tokens
     # 1. Read connect payload
     if not CONNECT_JSON.exists():
         print("ERROR: connect-qr.json not found. Run connect_qr_v5.py first.")
+        sys.exit(1)
+
+    # Never publish a code that does not match the private key on disk.
+    try:
+        current_identity(BASE_DIR, publish=True)
+    except ImportError:
+        print("ERROR: 'cryptography' package required. Install: python3 -m pip install --user cryptography (add --break-system-packages if it answers 'externally-managed-environment')")
+        sys.exit(1)
+    except (IdentityError, OSError) as e:
+        print(f"ERROR: {e}")
         sys.exit(1)
 
     with open(CONNECT_JSON) as f:
@@ -79,30 +99,41 @@ def main():
 
     if not access_token or not poll_token:
         print(f"ERROR: unexpected response: {result}")
+        if result.get("error") == "id_already_registered":
+            sys.exit(EXIT_REFUSED)
         sys.exit(1)
 
     print(f"Access token: {access_token[:15]}...")
     print(f"Poll token:   {poll_token[:15]}...")
 
     # 3. Save to relay-config.json
-    config = {}
-    if CONFIG_FILE.exists():
-        with open(CONFIG_FILE) as f:
-            config = json.load(f)
-
-    config.update({
-        "relay_url": relay_url,
-        "id": agent_id,
-        "fingerprint": fingerprint,
-        "access_token": access_token,
-        "poll_token": poll_token,
-    })
-
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(config, f, indent=2)
+    targets = [CONFIG_FILE]
+    # A workspace that has the config but not the keys: its poller reads that copy.
+    custom = Path(os.environ.get("HEALTHSYNC_WS") or BASE_DIR) / "relay-config.json"
+    if custom != CONFIG_FILE and custom.exists():
+        targets.append(custom)
+    for target in targets:
+        try:
+            config = json.loads(target.read_text())
+        except (OSError, ValueError):
+            config = {}  # missing or damaged: everything it needs is below
+        config.update({
+            "relay_url": relay_url,
+            "id": agent_id,
+            "fingerprint": fingerprint,
+            "access_token": access_token,
+            "poll_token": poll_token,
+        })
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")  # 0600
+        with os.fdopen(fd, "w") as f:
+            json.dump(config, f, indent=2)
+        os.replace(tmp, target)
 
     print(f"\n✅ Saved to {CONFIG_FILE}")
+
+    if os.environ.get("HEALTHSYNC_SKIP_DAEMON"):
+        return  # token renewal: the supervisor is already in place
 
     # Self-install the supervised poller so the USER never runs any commands.
     # Best-effort and idempotent: pairing must still succeed even if supervision
@@ -110,7 +141,8 @@ def main():
     ensure = Path(__file__).resolve().parent / "ensure_daemon.sh"
     try:
         r = subprocess.run(
-            ["bash", str(ensure)], capture_output=True, text=True, timeout=60
+            ["bash", str(ensure)], capture_output=True, text=True, timeout=60,
+            env={**os.environ, "HEALTHSYNC_WS": str(targets[-1].parent)},
         )
         out = (r.stdout or r.stderr).strip()
         if out:

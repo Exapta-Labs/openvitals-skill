@@ -35,10 +35,14 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from workspace import (KEY_NAME, ROTATION, SIGN_KEY_NAME, IdentityError, connect_payload, current_identity,
+                       read_json, stage_identity, switch_identity, workspace)
 
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -49,22 +53,15 @@ try:
     )
     from cryptography.hazmat.primitives import serialization
 except ImportError:
-    print("ERROR: 'cryptography' package required. Install: pip3 install cryptography")
+    print("ERROR: 'cryptography' package required. Install: python3 -m pip install --user cryptography (add --break-system-packages if it answers 'externally-managed-environment')")
     sys.exit(1)
 
 # Base dir — overridable for disposable test identities.
-BASE_DIR = Path(
-    os.environ.get(
-        "OPENVITALS_BASE_DIR",
-        str(Path.home() / ".openclaw" / "workspace" / "healthsync-server"),
-    )
-)
-SECRETS_DIR = BASE_DIR / "secrets"
+BASE_DIR = Path(os.environ.get("OPENVITALS_BASE_DIR") or workspace())
 STATE_FILE = BASE_DIR / "state.json"
 CONFIG_FILE = BASE_DIR / "relay-config.json"
 CONNECT_JSON = BASE_DIR / "connect-qr.json"
-SIG_KEY_PATH = SECRETS_DIR / "signing_private_key_v5.pem"
-ENC_KEY_PATH = SECRETS_DIR / "encryption_private_key_v5.pem"
+SIG_KEY_PATH = BASE_DIR / SIGN_KEY_NAME
 
 ASSUME_YES = "--yes" in sys.argv or "-y" in sys.argv
 
@@ -107,7 +104,11 @@ def main() -> None:
         print(f"ERROR: {SIG_KEY_PATH} not found (need current signing key).")
         sys.exit(1)
 
-    state = json.loads(STATE_FILE.read_text())
+    try:
+        state = current_identity(BASE_DIR)
+    except IdentityError as e:
+        print(f"ERROR: {e}")
+        sys.exit(1)
     config = json.loads(CONFIG_FILE.read_text())
 
     agent_id = state.get("id", "")
@@ -188,6 +189,20 @@ def main() -> None:
     cert = dict(cert_core)
     cert["sig_by_prev_sig_key"] = base64.b64encode(sig).decode()
 
+    # Keep the new keys on disk BEFORE the relay hears of them. If it accepts and
+    # its answer is lost, the phone will seal with keys that only exist here;
+    # decrypt_sync_v5.py finds them in this folder.
+    os.umask(0o077)
+    new_state = {**state, "version": 5, "id": agent_id, "fingerprint": new_fingerprint,
+                 "sig_pub_b64": new_sig_b64, "enc_pub_b64": new_enc_b64}
+    pem = (serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+    new_sig_pem, new_enc_pem = new_sig_priv.private_bytes(*pem), new_enc_priv.private_bytes(*pem)
+    files = {"state.json": new_state}
+    if CONNECT_JSON.exists():
+        relay = (read_json(CONNECT_JSON) or {}).get("relay") or {"url": relay_url}
+        files["connect-qr.json"] = connect_payload(new_state, relay)
+    unconfirmed = stage_identity(BASE_DIR, ROTATION, {SIGN_KEY_NAME: new_sig_pem, KEY_NAME: new_enc_pem}, files)
+
     # 5. POST to /api/rotate-v5.
     rotate_url = f"{relay_url}/api/rotate-v5"
     body_json = json.dumps(cert, separators=(",", ":"))
@@ -202,80 +217,27 @@ def main() -> None:
             check=True, capture_output=True, text=True, timeout=20,
         )
         result = json.loads(proc.stdout)
-    except subprocess.CalledProcessError as e:
-        print(f"ERROR: curl failed (code {e.returncode}): {e.stderr}")
-        sys.exit(1)
-    except json.JSONDecodeError:
-        print(f"ERROR: invalid JSON from relay: {proc.stdout[:200]}")
+    except (subprocess.SubprocessError, ValueError) as e:
+        print(f"ERROR: no usable answer from the relay ({type(e).__name__}). It may or may not have rotated.")
+        print(f"Both sets of keys are kept; the new ones are in {unconfirmed}")
+        print("Whatever the phone sends can be opened either way. If new data stops arriving, see SKILL.md Step 2.-1.")
         sys.exit(1)
 
     if result.get("status") != "ok" or result.get("new_fingerprint") != new_fingerprint:
         print(f"ERROR: rotation rejected by relay: {result}")
+        if result.get("error") in ("bad_request", "rate_limited"):
+            shutil.rmtree(unconfirmed)  # refused before any change: nobody will ever use these keys
+        else:
+            print(f"The new keys are kept in {unconfirmed}, in case it did rotate.")
         sys.exit(1)
 
     print(f"\n✅ Relay accepted rotation. new_fingerprint={result['new_fingerprint']}")
 
     # 6. Persist new keys + state. Write keys ONLY after the relay accepted, so a
     #    rejected rotation never strands us with keys the relay doesn't know.
-    SECRETS_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(SECRETS_DIR, 0o700)
-    SIG_KEY_PATH.write_bytes(
-        new_sig_priv.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
-    )
-    os.chmod(SIG_KEY_PATH, 0o600)
-    ENC_KEY_PATH.write_bytes(
-        new_enc_priv.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
-    )
-    os.chmod(ENC_KEY_PATH, 0o600)
-
-    state.update(
-        {
-            "version": 5,
-            "id": agent_id,
-            "fingerprint": new_fingerprint,
-            "sig_pub_b64": new_sig_b64,
-            "enc_pub_b64": new_enc_b64,
-        }
-    )
-    STATE_FILE.write_text(json.dumps(state, indent=2))
-
-    # connect-qr.json (if present) — refresh keys/fingerprint, keep id + relay.
-    if CONNECT_JSON.exists():
-        try:
-            connect = json.loads(CONNECT_JSON.read_text())
-        except Exception:
-            connect = {}
-        connect.update(
-            {
-                "v": 5,
-                "id": agent_id,
-                "sig": {
-                    "alg": "Ed25519",
-                    "publicKeyBase64": new_sig_b64,
-                },
-                "enc": {
-                    "alg": "X25519",
-                    "box": "X25519-ChaCha20Poly1305",
-                    "publicKeyBase64": new_enc_b64,
-                },
-                "fingerprint": new_fingerprint,
-            }
-        )
-        if "relay" not in connect:
-            connect["relay"] = {"url": relay_url}
-        CONNECT_JSON.write_text(json.dumps(connect, indent=2))
-
-    # relay-config.json — refresh fingerprint (tokens unchanged).
-    config["fingerprint"] = new_fingerprint
-    CONFIG_FILE.write_text(json.dumps(config, indent=2))
+    #    The old keys are copied first: envelopes sealed with them are on their way.
+    #    An interrupted switch is finished by the next script that runs.
+    switch_identity(BASE_DIR, unconfirmed)
 
     print(f"Updated: {STATE_FILE}")
     print(f"Updated: {CONFIG_FILE}")

@@ -12,8 +12,8 @@ Generates:
     - QR code PNG (if qrencode installed)
 
 Output files:
-    ~/.openclaw/workspace/healthsync-server/secrets/sig_private.pem   (600)
-    ~/.openclaw/workspace/healthsync-server/secrets/enc_private.pem   (600)
+    ~/.openclaw/workspace/healthsync-server/secrets/signing_private_key_v5.pem      (600)
+    ~/.openclaw/workspace/healthsync-server/secrets/encryption_private_key_v5.pem   (600)
     ~/.openclaw/workspace/healthsync-server/state.json
     ~/.openclaw/workspace/healthsync-server/registration-qr.json
     ~/.openclaw/workspace/healthsync-server/registration-qr.png       (if qrencode available)
@@ -27,7 +27,9 @@ import secrets
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+
+from workspace import (KEY_NAME, NEW, SIGN_KEY_NAME, IdentityError, current_identity, stage_identity,
+                       switch_identity, workspace)
 
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -35,13 +37,11 @@ try:
     from cryptography.hazmat.primitives import serialization
 except ImportError:
     print("ERROR: 'cryptography' package required.")
-    print("Install: pip3 install cryptography")
+    print("Install: python3 -m pip install --user cryptography (add --break-system-packages if it answers 'externally-managed-environment')")
     sys.exit(1)
 
 # Paths
-BASE_DIR = Path.home() / ".openclaw" / "workspace" / "healthsync-server"
-SECRETS_DIR = BASE_DIR / "secrets"
-STATE_FILE = BASE_DIR / "state.json"
+BASE_DIR = workspace()
 REG_JSON_FILE = BASE_DIR / "registration-qr.json"
 REG_PNG_FILE = BASE_DIR / "registration-qr.png"
 
@@ -53,26 +53,8 @@ def generate_id() -> str:
     return f"ahs_{secrets.token_hex(12)}"
 
 
-def load_or_create_state() -> dict:
-    """Load existing state or create new."""
-    if STATE_FILE.exists() and not FORCE:
-        with open(STATE_FILE) as f:
-            state = json.load(f)
-        if "id" in state and "version" in state:
-            return state
-    return {}
-
-
-def save_state(state: dict):
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2)
-
-
 def generate_keys():
-    """Generate Ed25519 + X25519 keypairs."""
-    SECRETS_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(SECRETS_DIR, 0o700)
+    """Generate Ed25519 + X25519 keypairs. Returns both public keys and the PEMs to store."""
 
     # Ed25519 (signing)
     sig_private = Ed25519PrivateKey.generate()
@@ -102,17 +84,7 @@ def generate_keys():
         format=serialization.PublicFormat.Raw,
     )
 
-    # Save private keys (600 permissions)
-    sig_key_path = SECRETS_DIR / "signing_private_key_v5.pem"
-    enc_key_path = SECRETS_DIR / "encryption_private_key_v5.pem"
-
-    sig_key_path.write_bytes(sig_private_pem)
-    os.chmod(sig_key_path, 0o600)
-
-    enc_key_path.write_bytes(enc_private_pem)
-    os.chmod(enc_key_path, 0o600)
-
-    return sig_public_raw, enc_public_raw
+    return sig_public_raw, enc_public_raw, {SIGN_KEY_NAME: sig_private_pem, KEY_NAME: enc_private_pem}
 
 
 def compute_fingerprint(sig_pub: bytes, enc_pub: bytes, agent_id: str) -> str:
@@ -151,10 +123,16 @@ def generate_qr(json_str: str):
 
 
 def main():
-    # Load or create state
-    state = load_or_create_state()
+    os.umask(0o077)
+    try:
+        state = current_identity(BASE_DIR)
+    except IdentityError as e:
+        if not FORCE:
+            print(f"ERROR: {e}")
+            sys.exit(1)
+        state = None
 
-    if state.get("version") == 5 and not FORCE:
+    if state and not FORCE:
         print(f"Already onboarded (v5). ID: {state['id']}")
         print(f"Fingerprint: {state['fingerprint']}")
         print(f"Registration: {REG_JSON_FILE}")
@@ -164,14 +142,14 @@ def main():
     print("=== Open Vitals E2E Onboarding v5 ===\n")
 
     # Generate ID
-    agent_id = state.get("id") or generate_id()
+    agent_id = generate_id()
     print(f"Agent ID:     {agent_id}")
 
     # Generate keys
     print("Generating keypairs...")
-    sig_pub, enc_pub = generate_keys()
-    print(f"  Signing:    Ed25519  ({SECRETS_DIR / 'sig_private.pem'})")
-    print(f"  Encryption: X25519   ({SECRETS_DIR / 'enc_private.pem'})")
+    sig_pub, enc_pub, pems = generate_keys()
+    print(f"  Signing:    Ed25519  ({BASE_DIR / SIGN_KEY_NAME})")
+    print(f"  Encryption: X25519   ({BASE_DIR / KEY_NAME})")
 
     # Fingerprint
     fingerprint = compute_fingerprint(sig_pub, enc_pub, agent_id)
@@ -181,8 +159,17 @@ def main():
     reg = build_registration(agent_id, sig_pub, enc_pub, fingerprint)
     reg_json = json.dumps(reg, separators=(",", ":"))
 
-    # Save registration JSON
-    REG_JSON_FILE.write_text(json.dumps(reg, indent=2))
+    # Save the registration, the keys and the state together
+    switch_identity(BASE_DIR, stage_identity(BASE_DIR, NEW, pems, {
+        REG_JSON_FILE.name: reg,
+        "state.json": {
+            "version": 5,
+            "id": agent_id,
+            "fingerprint": fingerprint,
+            "sig_pub_b64": base64.b64encode(sig_pub).decode(),
+            "enc_pub_b64": base64.b64encode(enc_pub).decode(),
+        },
+    }))
     print(f"\nRegistration JSON: {REG_JSON_FILE}")
 
     # Generate QR
@@ -193,16 +180,6 @@ def main():
         print("  macOS:           brew install qrencode")
         print("  Debian/Ubuntu:   sudo apt-get install -y qrencode")
         print(f"\nManual payload:\n{reg_json}")
-
-    # Update state
-    state.update({
-        "version": 5,
-        "id": agent_id,
-        "fingerprint": fingerprint,
-        "sig_pub_b64": base64.b64encode(sig_pub).decode(),
-        "enc_pub_b64": base64.b64encode(enc_pub).decode(),
-    })
-    save_state(state)
 
     print("\n⚠️  NEVER share private keys from secrets/ folder.")
     print("✅  Done. User scans QR in the app to connect.")

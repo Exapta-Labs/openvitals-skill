@@ -18,9 +18,10 @@ No private keys are included in the output.
 
 import json
 import sys
-from pathlib import Path
 
-BASE_DIR = Path.home() / ".openclaw" / "workspace" / "healthsync-server"
+from workspace import IdentityError, current_identity, workspace
+
+BASE_DIR = workspace()
 CONNECT_JSON = BASE_DIR / "connect-qr.json"
 STATE_FILE = BASE_DIR / "state.json"
 
@@ -37,6 +38,16 @@ def main():
 
     if not CONNECT_JSON.exists():
         print("ERROR: connect-qr.json not found. Run connect_qr_v5.py first.", file=sys.stderr)
+        sys.exit(1)
+
+    # Never publish a code that does not match the private key on disk.
+    try:
+        current_identity(BASE_DIR, publish=True)
+    except ImportError:
+        print("ERROR: 'cryptography' package required. Install: python3 -m pip install --user cryptography (add --break-system-packages if it answers 'externally-managed-environment')", file=sys.stderr)
+        sys.exit(1)
+    except (IdentityError, OSError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
     with open(CONNECT_JSON) as f:
@@ -83,7 +94,7 @@ def main():
     print("=" * 70)
     print()
     print("→ Send the CONNECT_HEX line above to the user.")
-    print("→ User: Open Vitals → Connect → Paste hex → confirm.")
+    print("→ User: Open Vitals → My own AI agent → Hex Key (or Settings → Connect an assistant or agent → Connect Manually).")
 
 
 if __name__ == "__main__":

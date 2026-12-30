@@ -5,6 +5,7 @@ const path = require("path");
 const PORT = parseInt(process.env.HEALTHSYNC_PORT || "18801", 10);
 const LOCAL_TOKEN = process.env.HEALTHSYNC_TOKEN || "";
 const DEBUG = process.env.HEALTHSYNC_DEBUG === "1";
+process.umask(0o077); // health data: private to this user
 const DATA_DIR = process.env.HEALTHSYNC_DATA_DIR || path.join(process.env.HOME || "", ".openclaw", "workspace", "healthsync-server", "data");
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });

@@ -1,118 +1,164 @@
 #!/usr/bin/env bash
-# Process HealthSync data into Obsidian health note
-# Aggregates ALL unprocessed syncs, uses latest value per metric
+# Write decrypted syncs into daily Obsidian notes: one note per day of data,
+#   <vault>/Daily Notes/<year>/health-<day>.md
+#
+# The same day arrives many times: for each metric the newest value wins. A
+# metric that did not arrive gets no line (it is unknown, not zero). Only the
+# "Health Data" section is rewritten; other text in the note stays. If the vault
+# is a git repository, only the notes written here are committed.
+#
+# Needs HEALTHSYNC_VAULT_PATH. Files that hold nothing we know stay in data/.
 set -euo pipefail
 
-DATA_DIR="${HEALTHSYNC_DATA_DIR:-$HOME/.openclaw/workspace/healthsync-server/data}"
-VAULT="${HEALTHSYNC_VAULT_PATH:-$HOME/Documents/Obsidian Vaults/OpenClaw-Brain/OpenClaw-Brain}"
-PROCESSED_DIR="$DATA_DIR/processed"
-YEAR=$(date +%Y)
-DATE=$(date +%Y-%m-%d)
-NOTE_DIR="$VAULT/Daily Notes/$YEAR"
-NOTE_FILE="$NOTE_DIR/health-${DATE}.md"
-
-mkdir -p "$PROCESSED_DIR" "$NOTE_DIR"
-
-# Find ALL unprocessed sync files
-FILES=$(find "$DATA_DIR" -maxdepth 1 -name "sync-*.json" -type f 2>/dev/null | sort)
-if [[ -z "$FILES" ]]; then
-    echo "No unprocessed syncs"
-    exit 0
+if [ -z "${HEALTHSYNC_VAULT_PATH:-}" ]; then
+    echo "ERROR: set HEALTHSYNC_VAULT_PATH to the root of your vault" >&2
+    exit 1
 fi
-file_count=$(echo "$FILES" | wc -l | tr -d ' ')
-if [[ $file_count -eq 0 ]]; then
-    echo "No unprocessed syncs"
-    exit 0
+DATA_DIR="${HEALTHSYNC_DATA_DIR:-}"
+if [ -z "$DATA_DIR" ]; then
+    WS="${HEALTHSYNC_WS:-$HOME/.openclaw/workspace/healthsync-server}"
+    [ -f "$WS/secrets/encryption_private_key_v5.pem" ] || WS="$HOME/.openclaw/workspace/healthsync-server"
+    DATA_DIR="$WS/data"
 fi
-echo "Found $file_count sync file(s) to process"
 
-# Get latest file
-LATEST=$(echo "$FILES" | tail -n 1)
-echo "Using latest: $(basename "$LATEST")"
+"${HEALTHSYNC_PYTHON:-python3}" - "$DATA_DIR" "$HEALTHSYNC_VAULT_PATH" <<'PY'
+import json
+import re
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
 
-# Aggregate steps (sum if multiple syncs in same day)
-TOTAL_STEPS=$(python3 -c "
-import json, os
-total = 0
-files = os.popen('echo \"$FILES\"').read().splitlines()
-for f in files:
-    try:
-        d = json.load(open(f.strip()))
-        total = max(total, d.get('steps', 0))  # max, not sum (same day = cumulative)
-    except: pass
-print(total)
-" 2>/dev/null || echo "0")
+data_dir, vault = Path(sys.argv[1]), Path(sys.argv[2])
+processed = data_dir / "processed"
 
-# Extract values from latest
-val() {
-    python3 -c "import json; d=json.load(open('$LATEST')); print(${1})" 2>/dev/null || echo "--"
+# section -> (label, unit, decimals, field in the current format, field in the older flat format)
+NOTE = {
+    "Actividade": [
+        ("Passos", "", 0, "activity.steps", "steps"),
+        ("Distância", " km", 1, "activity.distance_km", "distance_km"),
+        ("Calorias activas", " kcal", 0, "activity.active_calories_kcal", "calories"),
+        ("Calorias basais", " kcal", 0, "activity.basal_calories_kcal", "basal_energy_burned"),
+        ("Exercício", " min", 0, "activity.exercise_minutes", "exercise_minutes"),
+        ("Pisos subidos", "", 0, "activity.flights_climbed", "flights_climbed"),
+        ("Minutos em pé", " min", 0, "activity.stand_minutes", None),
+        ("Horas em pé", "", 0, None, "stand_hours"),
+    ],
+    "Sono": [
+        ("Total", " h", 1, "sleep.total_hours", "sleep_hours"),
+        ("Core", " h", 1, "sleep.core_hours", "sleep_core"),
+        ("Deep", " h", 1, "sleep.deep_hours", "sleep_deep"),
+        ("REM", " h", 1, "sleep.rem_hours", "sleep_rem"),
+        ("Na cama", " h", 1, "sleep.in_bed_hours", "time_in_bed"),
+    ],
+    "Coração": [
+        ("BPM médio", "", 0, "heart.hr_avg_bpm", "heart_rate_avg"),
+        ("BPM repouso", "", 0, "heart.resting_hr_bpm", "resting_heart_rate"),
+        ("BPM max", "", 0, "heart.hr_max_bpm", "heart_rate_max"),
+        ("BPM min", "", 0, "heart.hr_min_bpm", "heart_rate_min"),
+        ("HRV", " ms", 0, "heart.hrv_ms", "heart_rate_variability"),
+        ("Walking HR", " bpm", 0, "heart.walking_hr_avg_bpm", "walking_heart_rate_avg"),
+    ],
+    "Corpo": [
+        ("Peso", " kg", 1, "body.weight_kg", "body_mass"),
+        ("Altura", " cm", 0, None, "height"),
+        ("IMC", "", 1, "body.bmi", "body_mass_index"),
+        ("Gordura", "%", 1, "body.body_fat_pct", "body_fat_pct"),
+        ("Massa magra", " kg", 1, "body.lean_mass_kg", "lean_body_mass"),
+    ],
+    "Respiratório": [
+        ("SpO2", "%", 0, "heart.spo2_pct", "oxygen_saturation"),
+        ("Respiração", " rpm", 1, "heart.respiratory_rate_rpm", "respiratory_rate"),
+        ("Ruído ambiente", " dBA", 0, None, "environmental_audio_exposure"),
+    ],
 }
+METRICS = [(section, m) for section, rows in NOTE.items() for m in rows]
+START, END = "# Health Data — ", "<!-- end of health data -->"
 
-# Build note content
-CONTENT="# Health Data — ${DATE}
 
-## Actividade
-- Passos: ${TOTAL_STEPS}
-- Distância: $(val "f\"{d.get('distance_km',0):.1f}\"") km
-- Calorias activas: $(val "int(d.get('calories',0))") kcal
-- Calorias basais: $(val "int(d.get('basal_energy_burned',0))") kcal
-- Exercício: $(val "int(d.get('exercise_minutes',0))") min
-- Pisos subidos: $(val "int(d.get('flights_climbed',0))")
-- Horas em pé: $(val "int(d.get('stand_hours',0))")
+def read(path):
+    """(day, sort key, {label: value}) or None if there is nothing we know in it."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        # Older records have no day: use the date they arrived, which is in the file name.
+        arrived = re.match(r"sync-(\d{4}-\d\d-\d\d)", path.name)
+        day = record.get("day") or (arrived[1] if arrived
+                                    else date.fromtimestamp(path.stat().st_mtime).isoformat())
+        day = date.fromisoformat(day).isoformat()
+        values = {}
+        for section, (label, _, _, new, old) in METRICS:
+            value = None
+            if new:
+                group, field = new.split(".")
+                value = (record.get(group) or {}).get(field)
+            if value is None and old:
+                value = record.get(old)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                values[section, label] = value
+        return (day, (str(record.get("generated_at") or ""), path.name), values) if values else None
+    except (ValueError, TypeError, AttributeError, OSError):
+        return None
 
-## Sono
-- Total: $(val "f\"{d.get('sleep_hours',0):.1f}\"") h
-- Core: $(val "f\"{d.get('sleep_core',0):.1f}\"") h
-- Deep: $(val "f\"{d.get('sleep_deep',0):.1f}\"") h
-- REM: $(val "f\"{d.get('sleep_rem',0):.1f}\"") h
-- Na cama: $(val "f\"{d.get('time_in_bed',0):.1f}\"") h
 
-## Coração
-- BPM médio: $(val "int(d.get('heart_rate_avg',0))")
-- BPM repouso: $(val "int(d.get('resting_heart_rate',0))")
-- BPM max: $(val "int(d.get('heart_rate_max',0))")
-- BPM min: $(val "int(d.get('heart_rate_min',0))")
-- HRV: $(val "int(d.get('heart_rate_variability',0))") ms
-- Walking HR: $(val "int(d.get('walking_heart_rate_avg',0))") bpm
+files = sorted(data_dir.glob("sync-*.json"))
+if not files:
+    print("No unprocessed syncs")
+    sys.exit(0)
+print(f"Found {len(files)} sync file(s) to process")
 
-## Corpo
-- Peso: $(val "f\"{d.get('body_mass',0):.1f}\"") kg
-- Altura: $(val "int(d.get('height',0))") cm
-- IMC: $(val "f\"{d.get('body_mass_index',0):.1f}\"")
-- Gordura: $(val "f\"{d.get('body_fat_pct',0):.1f}\"")%
-- Massa magra: $(val "f\"{d.get('lean_body_mass',0):.1f}\"") kg
+fresh = {}
+for path in files:
+    record = read(path)
+    if record:
+        fresh[path] = record
+    else:
+        print(f"Left in place, nothing known in it: {path.name}")
+days = {record[0] for record in fresh.values()}
+# Earlier sends of the same days: a later, poorer one must not erase what they had.
+earlier = [r for r in map(read, processed.glob("sync-*.json")) if r and r[0] in days]
 
-## Respiratório
-- SpO2: $(val "int(d.get('oxygen_saturation',0))")%
-- Respiração: $(val "f\"{d.get('respiratory_rate',0):.1f}\"") rpm
-- Ruído ambiente: $(val "f\"{d.get('environmental_audio_exposure',0):.0f}\"") dBA"
+notes = []
+for day in sorted(days):
+    values = {}
+    for _, _, more in sorted((r for r in [*fresh.values(), *earlier] if r[0] == day), key=lambda r: r[1]):
+        values.update(more)
+    lines = [START + day]
+    for section, rows in NOTE.items():
+        known = [f"- {label}: {values[section, label]:.{decimals}f}{unit}"
+                 for label, unit, decimals, _, _ in rows if (section, label) in values]
+        if known:
+            lines += ["", f"## {section}", *known]
+    text = "\n".join([*lines, "", END])
 
-# Write note (update section if exists, create if not)
-if [ -f "$NOTE_FILE" ]; then
-    # File exists — check if it has our header
-    if grep -q "# Health Data —" "$NOTE_FILE"; then
-        # Replace entire file (same day update with latest data)
-        echo "$CONTENT" > "$NOTE_FILE"
-        echo "Updated: $NOTE_FILE"
-    else
-        # Append our section
-        echo "" >> "$NOTE_FILE"
-        echo "$CONTENT" >> "$NOTE_FILE"
-        echo "Appended to: $NOTE_FILE"
-    fi
-else
-    echo "$CONTENT" > "$NOTE_FILE"
-    echo "Created: $NOTE_FILE"
-fi
+    note = vault / "Daily Notes" / day[:4] / f"health-{day}.md"
+    note.parent.mkdir(parents=True, exist_ok=True)
+    before = note.read_text(encoding="utf-8") if note.exists() else ""
+    # Notes written by earlier versions have no end mark: there the section runs to the end.
+    section = re.compile(re.escape(START) + r".*?(?:" + re.escape(END) + r"|\Z)", re.S)
+    if section.search(before):
+        after = section.sub(lambda _: text, before, count=1)
+    else:
+        after = before + ("\n" if before else "") + text + "\n"
+    if after != before:
+        note.write_text(after, encoding="utf-8")
+        print(f"Written: {note}")
+    notes.append(str(note.relative_to(vault)))
 
-# Move processed files
-count=0
-for f in $(echo "$FILES"); do
-    mv "$f" "$PROCESSED_DIR/"
-    ((count++))
-done
-echo "Moved $count file(s) to processed/"
+processed.mkdir(parents=True, exist_ok=True)
+for path in fresh:
+    path.rename(processed / path.name)
+print(f"Moved {len(fresh)} file(s) to processed/")
 
-# Git commit
-cd "$VAULT" && git add -A && git commit -m "health: ${DATE}" 2>/dev/null || true
-echo "Done"
+
+def git(*args):
+    try:
+        return subprocess.run(["git", "-C", str(vault), *args], capture_output=True).returncode
+    except OSError:
+        return 1  # git is not installed
+
+
+if notes and git("rev-parse", "--is-inside-work-tree") == 0:
+    git("add", "--", *notes)
+    git("commit", "-m", f"health: {date.today().isoformat()}", "--", *notes)  # these notes only
+print("Done")
+PY
